@@ -24,7 +24,10 @@ use std::{
 
 use super::{
     Budget, ImageData, Lease, MemoryCache, Natural,
-    loader::{Context, Loader, Location, Priority, Progress, ReadHandler, Stale, Ticket, loader},
+    loader::{
+        Context, DecodeKey, Loader, Location, Priority, Progress, ReadHandler, Stale, Ticket,
+        loader,
+    },
     memory::{bucket, wanted},
 };
 use crate::{
@@ -244,7 +247,9 @@ impl<V: Clone + Send + Sync + 'static> Stale for Shared<V> {
 
 struct Pending<V> {
     waiters: Vec<(u64, KeyedDone<V>)>,
-    ticket: Ticket,
+    /// Its place in `Loader::decodes` until a worker takes it or the last
+    /// waiter cancels it there.
+    queued: Option<DecodeKey>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -395,6 +400,11 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        lock(&self.shared.pending).len()
+    }
+
     /// The decoded entries.
     pub fn memory(&self) -> &MemoryCache<Key, Decoded<V>> {
         &self.memory
@@ -513,6 +523,34 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         )
     }
 
+    /// Has `requests`' images decoded on the decode threads, waiting `wait`
+    /// at most: a view that asks for one then has it here and now. One that
+    /// takes longer goes on, and reaches who asks for it as any other. For
+    /// a thread that may wait, which a UI thread may not.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare(&self, requests: Vec<Request>, wait: std::time::Duration) {
+        let until = std::time::Instant::now() + wait;
+        let (tx, decoded) = std::sync::mpsc::channel();
+        let tickets: Vec<Ticket> = requests
+            .into_iter()
+            .filter(|request| self.cached(request).is_none())
+            .map(|request| {
+                let tx = tx.clone();
+                let done = move |_| {
+                    let _ = tx.send(());
+                };
+                self.load_keyed(request, Box::new(done))
+            })
+            .collect();
+        drop(tx);
+        for ticket in tickets {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let _ = decoded.recv_timeout(left);
+            ticket.detach();
+        }
+    }
+
     /// Checks an unbundled file against `current_source` on a dedicated stat
     /// thread (never taking a download slot). With `on_change`, decodes the
     /// new version when the file changed and calls `on_change` with it and its
@@ -599,7 +637,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         let (key, target) = self.key(request, &source, natural);
         // Lock order is strictly stage -> pending -> loader.decodes so a
         // concurrent give_up cannot slip between recording s.decode and
-        // inserting the waiter + decode ticket into pending.
+        // inserting the waiter + queued decode key into pending.
         let (read, hit) = {
             let mut s = lock(stage);
             if s.cancelled {
@@ -618,15 +656,22 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
                     let images = self.clone();
                     let job_key = key.clone();
                     let transient = bytes.rgba().is_some();
-                    let ticket = self.loader.decode(request.priority, move || {
-                        let result = (images.shared.decoder)(&bytes, &target);
-                        images.decoded(job_key, result, transient);
-                    });
+                    let queued = self.loader.enqueue_decode(
+                        request.priority,
+                        Box::new(move || {
+                            let result =
+                                crate::element::caught(|| (images.shared.decoder)(&bytes, &target))
+                                    .unwrap_or_else(|m| {
+                                        Err(format!("image decoder panicked: {m}"))
+                                    });
+                            images.decoded(job_key, result, transient);
+                        }),
+                    );
                     pending.insert(
                         key,
                         Pending {
                             waiters: vec![(id, done)],
-                            ticket,
+                            queued: Some(queued),
                         },
                     );
                 }
@@ -688,7 +733,9 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
     }
 
     /// Request `id` gave up: its read, or its place among a decode's
-    /// waiters, goes (and the decode, when nobody else waits for it).
+    /// waiters, goes (and a decode not yet taken by a worker, when nobody
+    /// else waits for it; one already running stays pending until it ends so
+    /// a reload joins it instead of decoding the key twice).
     fn give_up(&self, stage: &Mutex<Stage>, id: u64) {
         let (read, key) = {
             let mut s = lock(stage);
@@ -697,18 +744,34 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         };
         drop(read);
         let Some(key) = key else { return };
-        let ticket = {
+        let (waiter, cancelled) = {
             let mut pending = lock(&self.shared.pending);
             let Some(p) = pending.get_mut(&key) else {
                 return;
             };
-            p.waiters.retain(|(w, _)| *w != id);
+            let waiter = if p.waiters.last().is_some_and(|(w, _)| *w == id) {
+                p.waiters.pop()
+            } else {
+                let pos = p.waiters.iter().position(|(w, _)| *w == id);
+                pos.map(|pos| p.waiters.remove(pos))
+            };
+            let Some(waiter) = waiter else { return };
             if !p.waiters.is_empty() {
-                return;
+                (waiter, None)
+            } else {
+                let queued = p
+                    .queued
+                    .take()
+                    .and_then(|queued| self.loader.take_queued_decode(queued));
+                if queued.is_some() {
+                    pending.remove(&key);
+                }
+                (waiter, queued)
             }
-            pending.remove(&key).map(|p| p.ticket)
         };
-        drop(ticket);
+        // Dropped outside `pending`: a callback or decode closure may drop
+        // other tickets.
+        drop((waiter, cancelled));
     }
 }
 

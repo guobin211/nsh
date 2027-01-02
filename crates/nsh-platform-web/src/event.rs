@@ -41,7 +41,7 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
             message: text("message"),
         },
         // `{ position, pagePosition, modifiers, pressedButton }`, as handlers
-        // get it.
+        // get it, and `atRest`.
         EventKind::MouseEnter
         | EventKind::MouseLeave
         | EventKind::MouseMove
@@ -51,10 +51,10 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
                 .get("pressedButton")
                 .and_then(|v| v.as_str())
                 .and_then(mouse_button);
-            EventPayload::Mouse(with_pointer(
-                nsh_core::MouseEvent::new(position, page_position, modifiers, pressed_button),
-                &value,
-            ))
+            let mut event =
+                nsh_core::MouseEvent::new(position, page_position, modifiers, pressed_button);
+            event.at_rest = value.get("atRest").and_then(|v| v.as_bool()) == Some(true);
+            EventPayload::Mouse(with_pointer(event, &value))
         }
         // `{ position, pagePosition, delta, phase, modifiers }`, as
         // handlers get it.
@@ -94,6 +94,19 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
         }
         // `{ position, pagePosition, modifiers, button }`, as handlers get
         // it.
+        EventKind::MouseDown => {
+            let (position, page_position, modifiers) = pointer_at(&value);
+            let button = value.get("button").and_then(|v| v.as_str())?;
+            EventPayload::Mouse(with_pointer(
+                nsh_core::MouseEvent::pressed(
+                    position,
+                    page_position,
+                    modifiers,
+                    mouse_button(button)?,
+                ),
+                &value,
+            ))
+        }
         EventKind::MouseUp => {
             let (position, page_position, modifiers) = pointer_at(&value);
             EventPayload::Mouse(with_pointer(
@@ -178,7 +191,9 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
         }
         EventKind::ChangeText | EventKind::SubmitEditing => EventPayload::Text {
             text: text("text"),
-            count: num("count") as u32,
+            // Whole: an `f32` keeps 24 bits, no edit above a value's number
+            // (`EventPayload::Text`).
+            count: value.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         },
         // `{ bounds: { origin, size } }`, as handlers get it.
         EventKind::CaretMove => {

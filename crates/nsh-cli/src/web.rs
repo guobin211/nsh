@@ -143,9 +143,7 @@ pub(crate) fn package(
     let dir = crate::package::output_dir(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
 
-    if dir.exists() {
-        fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
-    }
+    crate::output_dir::remove(options.out, &dir)?;
     let asset_base = options.asset_url.map(asset_url).transpose()?;
     // The files' URLs are absolute under `web.base`: the page is served at
     // every route of the app, with no `<base href>` ([`page`]).
@@ -298,6 +296,12 @@ pub(crate) fn package(
     for (path, bytes) in extensions.assets {
         publish_asset(path, &bytes)?;
     }
+    // A Rust app's translations are in its runtime (`Root::translations_json`).
+    let locales = if built.rust_root || !translations_apart(options.entry)? {
+        serde_json::Map::new()
+    } else {
+        publish_locales(&site, options.entry)?
+    };
     // The page imports it as it is: one module, its imports absolute URLs.
     let host = match &config.web.host {
         Some(path) => {
@@ -338,6 +342,9 @@ pub(crate) fn package(
     if !linked && let Some(path) = extension_module {
         app["imports"] = serde_json::json!({(EXTENSIONS): site.url(&path)});
     }
+    if !locales.is_empty() {
+        app["locales"] = locales.into();
+    }
     if let Some(glue) = &glue {
         app["glue"] = glue.as_str().into();
     }
@@ -353,7 +360,7 @@ pub(crate) fn package(
     }
     let style = site.add("nsh-page.css", page_style(appearance).as_bytes())?;
     let prefetch = site.add("nsh-prefetch.js", PAGE_PREFETCH.as_bytes())?;
-    let start = site.add("nsh-start.js", PAGE_START.as_bytes())?;
+    let start = site.add("nsh-start.js", page_start()?.as_bytes())?;
     if let Some(history) = config.web.history {
         app["history"] = history.into();
     }
@@ -362,6 +369,13 @@ pub(crate) fn package(
     if let Some(base) = &base {
         app["base"] = base.as_str().into();
     }
+    let page_hosts = page_connect(&config.web.connect)?;
+    // The page fetches its files from another origin there.
+    let with_assets = |sources: String| match &asset_base {
+        Some(base) => format!("{sources} {}", base.origin),
+        None => sources,
+    };
+    let media = media_src(built.capabilities.as_ref(), &page_hosts).map(with_assets);
     let html = page(&PageParts {
         name: page_title(config, name),
         appearance,
@@ -378,15 +392,8 @@ pub(crate) fn package(
             .collect::<Vec<_>>(),
         app: &app,
         policy: page_policy(
-            connect_src(
-                built.capabilities.as_ref(),
-                &page_connect(&config.web.connect)?,
-            )
-            // The page fetches its files from another origin there.
-            .map(|sources| match &asset_base {
-                Some(base) => format!("{sources} {}", base.origin),
-                None => sources,
-            }),
+            connect_src(built.capabilities.as_ref(), &page_hosts).map(with_assets),
+            media.as_deref(),
             frame_src(built.capabilities.as_ref()),
         )
         .as_deref(),
@@ -408,8 +415,13 @@ pub(crate) fn package(
     // URLs and reads clipboard images as `data:` URIs.
     let whole = !(linked || built.rust_root);
     ui::detail(format!(
-        "under a Content-Security-Policy it needs script-src 'self' 'wasm-unsafe-eval'{}; img-src 'self' blob: data:{}",
+        "under a Content-Security-Policy it needs script-src 'self' 'wasm-unsafe-eval'{}; {}{}",
         if whole { " blob: 'unsafe-inline'" } else { "" },
+        // Of an app that restricts its hosts, what the page's own policy has.
+        match &media {
+            Some(sources) => format!("img-src {sources}; media-src {sources}"),
+            None => format!("img-src {OWN_MEDIA}"),
+        },
         if whole {
             " (script-src: it loads a native module whole)"
         } else {
@@ -482,8 +494,10 @@ fn app_split<'a>(
         .filter_map(|gate| exports.iter().find(|e| *e == gate).map(String::as_str))
         .collect();
     lazy.extend(exports.iter().map(String::as_str).filter(|n| rust_part(n)));
-    if exports.iter().any(|e| e == GPU_GATE) {
-        lazy.push(GPU_GATE);
+    for gate in [GPU_GATE, GPU_WEBGL_GATE] {
+        if exports.iter().any(|e| e == gate) {
+            lazy.push(gate);
+        }
     }
     if built.rust_root {
         let app_parts: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
@@ -766,6 +780,8 @@ const SHADER_GATE: &str = "nsh_feature_shader";
 const SHADER_CALLBACKS: [&str; 2] = ["nsh_shader_pipeline_refused", "nsh_shader_first_frame"];
 /// The WebGPU device, requested by the page for its first GPU view.
 const GPU_GATE: &str = "nsh_feature_gpu";
+/// wgpu's WebGL 2 side, which the page loads when WebGPU gives no adapter.
+const GPU_WEBGL_GATE: &str = "nsh_feature_gpu_webgl";
 /// The decoder of WOFF and WOFF2 fonts (`nsh_core::woff`), which a font
 /// the app ships or registers needs ([`GatePlan::place_woff`]).
 const WOFF_GATE: &str = "nsh_feature_woff";
@@ -780,6 +796,9 @@ const AUDIO_GATE: &str = "nsh_feature_audio";
 /// imports `MediaSession` from `nsh` (or `nsh` whole), or uses its own Rust UI
 /// sets.
 const MEDIA_SESSION_GATE: &str = "nsh_feature_media_session";
+/// The action keymap and its default tables (`nsh_core::actions`): linked
+/// when the app uses named actions ([`uses_actions`]).
+const KEYMAP_GATE: &str = "nsh_feature_keymap";
 /// `EmojiPicker`'s emoji, which the page fetches for the first picker.
 const EMOJI_FILE: &str = "nsh-emoji.bin";
 
@@ -1511,6 +1530,13 @@ impl GatePlan {
                 }
             }
         }
+        // `keymap.bind` may name an action that only another chunk handles:
+        // once the app uses actions, all the code with `keymap` needs them.
+        let actions = every.iter().any(|uses| uses_actions(uses));
+        let needs_actions = |uses| actions && imports_keymap(uses);
+        if needs_actions(&first) && !main.iter().any(|g| g == KEYMAP_GATE) {
+            main.push(KEYMAP_GATE.to_owned());
+        }
         let kept_with_set = kept_with_set(&every, app_sets);
         let mut plan = BTreeMap::new();
         for (id, uses) in chunks {
@@ -1518,10 +1544,11 @@ impl GatePlan {
             if built.entry_imports.iter().any(|e| e == id) {
                 continue;
             }
-            let gates: Vec<String> = gates_of(Some(uses), app_sets, set_shaders)
-                .into_iter()
-                .filter(|g| !main.contains(g))
-                .collect();
+            let mut gates = gates_of(Some(uses), app_sets, set_shaders);
+            if needs_actions(uses) && !gates.iter().any(|g| g == KEYMAP_GATE) {
+                gates.push(KEYMAP_GATE.to_owned());
+            }
+            gates.retain(|g| !main.contains(g));
             if !gates.is_empty() {
                 plan.insert(id.to_owned(), gates);
             }
@@ -1972,6 +1999,7 @@ fn gates_of(
         gates.push(IMAGESIZE_GATE.into());
         gates.push(AUDIO_GATE.into());
         gates.push(MEDIA_SESSION_GATE.into());
+        gates.push(KEYMAP_GATE.into());
         gates.extend(app_sets.iter().flat_map(AppSet::every_gate));
         gates
     };
@@ -1991,6 +2019,9 @@ fn gates_of(
     }
     if uses.image_header {
         gates.push(IMAGESIZE_GATE.into());
+    }
+    if uses_actions(uses) {
+        gates.push(KEYMAP_GATE.into());
     }
     let mut add = |gate: String| {
         if !gates.contains(&gate) {
@@ -2100,6 +2131,38 @@ const SHADER_EXPORTS: &[&str] = &[
 /// `nsh`'s audio classes, on the audio gate: an import of either keeps
 /// `Sound` and `AudioPlayer` and their web command/event codecs.
 const AUDIO_EXPORTS: &[&str] = &["Sound", "AudioPlayer"];
+
+/// The modules that export `keymap`.
+const KEYMAP_MODULES: [&str; 2] = ["nsh", "nsh/keymap"];
+
+/// Whether code that uses `uses` imports `keymap`, by name or with its
+/// module whole.
+fn imports_keymap(uses: &nsh_bundler::NativeUse) -> bool {
+    KEYMAP_MODULES
+        .iter()
+        .any(|module| uses.imports.get(*module).is_some_and(|i| i.has("keymap")))
+}
+
+/// Whether code that uses `uses` may use named actions: it reads more of
+/// `keymap` than `bind` and `label`, or what it reads is not known. Binding
+/// a key to an action needs nothing more until some code handles or lists
+/// actions ([`GatePlan::planned`] then links them for the code that binds,
+/// too).
+fn uses_actions(uses: &nsh_bundler::NativeUse) -> bool {
+    uses.computed_import
+        || KEYMAP_MODULES
+            .iter()
+            .any(|module| match uses.imports.get(*module) {
+                // Its `members` are only the direct reads.
+                Some(nsh_bundler::Imported::All) => true,
+                Some(nsh_bundler::Imported::Names(names)) if names.contains("keymap") => {
+                    let members = uses.members.get(*module).and_then(|m| m.get("keymap"));
+                    !matches!(members, Some(nsh_bundler::Imported::Names(names))
+                        if names.iter().all(|n| matches!(n.as_str(), "bind" | "label")))
+                }
+                _ => false,
+            })
+}
 
 /// Whether code that uses `uses` may register a font while it runs, which
 /// may be a WOFF or WOFF2 file: it imports `registerFont` from `nsh` (or
@@ -2689,6 +2752,66 @@ fn font_loads(
     (eager, by_chunk)
 }
 
+/// The least text, in bytes, that a page must be spared for a file per
+/// language to be worth it: about 160 KB compressed. An app that chooses its
+/// language as it starts waits for one more request on the first visit, which
+/// takes as long as downloading that much at 10 Mbit/s.
+const APART_FROM: usize = 512 * 1024;
+
+/// Whether the translations of `entry`'s app are files of their own on the
+/// page ([`publish_locales`]): those of all languages but the largest one, which
+/// a visit may need, are at least [`APART_FROM`]. Fewer stay in the bundle.
+pub(crate) fn translations_apart(entry: &Path) -> anyhow::Result<bool> {
+    let dir = nsh_bundler::app_dir::app_dir_of(entry);
+    let translations = nsh_i18n::read_translations(&dir).map_err(anyhow::Error::msg)?;
+    Ok(spared(&translations) >= APART_FROM)
+}
+
+/// The bytes of all `translations` but the largest language's.
+fn spared(translations: &nsh_i18n::Translations) -> usize {
+    let sizes = translations.values().map(|table| {
+        let texts = table.iter().map(|(key, text)| key.len() + text.len());
+        texts.sum::<usize>()
+    });
+    let (all, largest) = sizes.fold((0, 0), |(all, largest), size| {
+        (all + size, size.max(largest))
+    });
+    all - largest
+}
+
+/// Writes the translations of `entry`'s app, a file per language, and gives
+/// their URLs by language. A file has every text its language shows: its own,
+/// and of the languages it falls back to (a shorter tag, then English) those
+/// it lacks, each under its language. Showing the app in a language takes one
+/// file, and what the app adds to a language (`addTranslations`) still counts
+/// where it would with all of them there.
+fn publish_locales(
+    site: &Site,
+    entry: &Path,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let dir = nsh_bundler::app_dir::app_dir_of(entry);
+    let translations = nsh_i18n::read_translations(&dir).map_err(anyhow::Error::msg)?;
+    let mut urls = serde_json::Map::new();
+    for locale in translations.keys() {
+        let shorter = locale.rmatch_indices('-').map(|(end, _)| &locale[..end]);
+        let mut tables = BTreeMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for tag in [locale.as_str()].into_iter().chain(shorter).chain(["en"]) {
+            let Some(table) = translations.get(tag) else {
+                continue;
+            };
+            let texts: BTreeMap<_, _> = table.iter().filter(|(key, _)| seen.insert(*key)).collect();
+            if tag == locale || !texts.is_empty() {
+                tables.entry(tag).or_insert(texts);
+            }
+        }
+        let json = serde_json::to_vec(&tables)?;
+        let url = site.add(&format!("locales/{locale}.json"), &json)?;
+        urls.insert(locale.clone(), url.into());
+    }
+    Ok(urls)
+}
+
 /// Fonts are read synchronously when the app starts or imports them: the
 /// page fetches them first.
 fn is_font(path: &str) -> bool {
@@ -2790,8 +2913,42 @@ fn connect_src(
     capabilities: Option<&nsh_core::access::Capabilities>,
     page: &[nsh_core::access::HostPattern],
 ) -> Option<String> {
-    let network = &capabilities?.network;
-    let mut sources = vec!["'self'".to_owned()];
+    let sources = granted_sources(capabilities?, page, true)?;
+    Some(format!("'self'{sources}"))
+}
+
+/// The page's `img-src` and `media-src` when the app restricts the hosts it
+/// reaches: `<img>`, CSS images, `<video>` (its poster) and `<audio>` are
+/// loaded by the browser, which follows their redirects as it does
+/// `fetch`'s. A policy names no methods or paths: a rule that grants no
+/// `GET` over HTTP(S) grants no image, and nsh checks the URL the app gives
+/// against the paths. `blob:` and `data:` are bytes the app has. `page`: as
+/// for [`connect_src`]. `None` also for an app with web views: the HTML it
+/// gives one inherits the policy, and its images may be any host's
+/// (`webview` does not limit what a page loads).
+fn media_src(
+    capabilities: Option<&nsh_core::access::Capabilities>,
+    page: &[nsh_core::access::HostPattern],
+) -> Option<String> {
+    let capabilities = capabilities.filter(|declared| declared.webview.is_none())?;
+    let sources = granted_sources(capabilities, page, false)?;
+    Some(format!("{OWN_MEDIA}{sources}"))
+}
+
+/// The images and media that come from no other host: the page's files, and
+/// the in-memory ones the runtime shows.
+const OWN_MEDIA: &str = "'self' blob: data:";
+
+/// The CSP sources, each after a space, of the hosts `capabilities.network`
+/// and `page` name: all that `connect-src` governs, or (`connect` false)
+/// what a `GET` over HTTP(S) reaches. `None`: any host.
+fn granted_sources(
+    capabilities: &nsh_core::access::Capabilities,
+    page: &[nsh_core::access::HostPattern],
+    connect: bool,
+) -> Option<String> {
+    let network = &capabilities.network;
+    let mut sources: Vec<String> = Vec::new();
     let mut add = |scheme: &str, host: &str, port: Option<u16>| {
         let host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
             format!("[{host}]")
@@ -2805,33 +2962,38 @@ fn connect_src(
         } else {
             host.to_owned()
         };
-        let source = format!("{scheme}://{authority}");
+        let source = format!(" {scheme}://{authority}");
         if !sources.contains(&source) {
             sources.push(source);
         }
+    };
+    let schemes: &[&str] = if connect {
+        &["http", "https", "ws", "wss"]
+    } else {
+        &["http", "https"]
     };
     for host in network.hosts.iter().chain(page) {
         let host = host.as_str();
         if host == "*" {
             return None;
         }
-        for scheme in ["http", "https", "ws", "wss"] {
+        for scheme in schemes {
             add(scheme, host, None);
         }
     }
     for grant in &network.http {
         let get = grant.methods.is_empty() || grant.methods.iter().any(|method| method == "GET");
-        for scheme in ["http", "https", "ws", "wss"] {
+        for scheme in schemes {
             if !grant.schemes.is_empty() && !grant.schemes.iter().any(|s| s == scheme) {
                 continue;
             }
-            if matches!(scheme, "http" | "https") {
+            if matches!(*scheme, "http" | "https") && (connect || get) {
                 add(scheme, grant.host.as_str(), grant.port);
             }
             // NSH checks a WebSocket handshake as GET over http/https,
             // or against a legacy ws/wss grant. CSP needs explicit schemes.
-            if get {
-                let websocket = match scheme {
+            if connect && get {
+                let websocket = match *scheme {
                     "http" | "ws" => "ws",
                     _ => "wss",
                 };
@@ -2839,7 +3001,7 @@ fn connect_src(
             }
         }
     }
-    Some(sources.join(" "))
+    Some(sources.concat())
 }
 
 /// What web views may open besides the declared hosts: pages a page makes
@@ -2873,11 +3035,17 @@ fn frame_src(capabilities: Option<&nsh_core::access::Capabilities>) -> Option<St
     Some(sources)
 }
 
-/// The page's Content-Security-Policy; `None`: it needs none.
-fn page_policy(connect: Option<String>, frame: Option<String>) -> Option<String> {
+/// The page's Content-Security-Policy; `None`: it needs none. `media`: the
+/// sources of images, and of video and sound.
+fn page_policy(
+    connect: Option<String>,
+    media: Option<&str>,
+    frame: Option<String>,
+) -> Option<String> {
     let connect = connect.map(|sources| format!("connect-src {sources}"));
+    let media = media.map(|sources| format!("img-src {sources}; media-src {sources}"));
     let frame = frame.map(|sources| format!("frame-src {sources}"));
-    let policy: Vec<_> = connect.into_iter().chain(frame).collect();
+    let policy: Vec<_> = connect.into_iter().chain(media).chain(frame).collect();
     (!policy.is_empty()).then(|| policy.join("; "))
 }
 
@@ -3006,6 +3174,12 @@ fn page_title<'a>(config: &'a AppConfig, name: &'a str) -> &'a str {
         .unwrap_or(name)
 }
 
+/// The page's script that starts the app ([`PAGE_START`]), without its
+/// comments and as short as it gets: every page downloads it.
+fn page_start() -> anyhow::Result<String> {
+    nsh_bundler::minify_module("nsh-start.js", PAGE_START).map_err(anyhow::Error::msg)
+}
+
 /// The page's styles ([`PAGE_STYLE`]) with its colors until the app draws
 /// (and on its error screen).
 fn page_style(appearance: Appearance) -> String {
@@ -3077,6 +3251,65 @@ mod tests {
     use nsh_core::element::Registry;
 
     use super::*;
+
+    #[test]
+    fn few_translations_stay_in_the_bundle() {
+        let dir = std::env::temp_dir().join(format!("nsh-web-apart-{}", std::process::id()));
+        fs::create_dir_all(dir.join("locales")).unwrap();
+        fs::write(dir.join("nsh.json"), "{}").unwrap();
+        let entry = dir.join("App.tsx");
+        fs::write(&entry, "").unwrap();
+        let write = |tag: &str, bytes: usize| {
+            let json = serde_json::json!({ "k": "x".repeat(bytes - 1) });
+            fs::write(dir.join(format!("locales/{tag}.json")), json.to_string()).unwrap();
+        };
+        assert!(!translations_apart(&entry).unwrap());
+        // One language is all a visit needs, whatever its size.
+        write("en", 2 * APART_FROM);
+        assert!(!translations_apart(&entry).unwrap());
+        write("de", APART_FROM - 1);
+        assert!(!translations_apart(&entry).unwrap());
+        write("fr", 1);
+        assert!(translations_apart(&entry).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_language_is_published_with_the_texts_it_falls_back_to() {
+        let dir = std::env::temp_dir().join(format!("nsh-web-locales-{}", std::process::id()));
+        fs::create_dir_all(dir.join("locales")).unwrap();
+        fs::write(dir.join("nsh.json"), "{}").unwrap();
+        let entry = dir.join("App.tsx");
+        fs::write(&entry, "").unwrap();
+        for (name, json) in [
+            ("en", r#"{ "hello": "Hello", "only": "English" }"#),
+            ("zh", r#"{ "hello": "你好", "bye": "再见" }"#),
+            ("zh-Hant", r#"{ "hello": "妳好" }"#),
+        ] {
+            fs::write(dir.join(format!("locales/{name}.json")), json).unwrap();
+        }
+        let out = dir.join("site");
+        let site = Site::new(&out, None).unwrap();
+        let urls = publish_locales(&site, &entry).unwrap();
+        assert_eq!(urls.keys().collect::<Vec<_>>(), ["en", "zh", "zh-Hant"]);
+        let path = out.join(urls["zh-Hant"].as_str().unwrap());
+        let texts: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            texts,
+            serde_json::json!({
+                "zh-Hant": { "hello": "妳好" },
+                "zh": { "bye": "再见" },
+                "en": { "only": "English" },
+            })
+        );
+        let path = out.join(urls["en"].as_str().unwrap());
+        let texts: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            texts,
+            serde_json::json!({ "en": { "hello": "Hello", "only": "English" } })
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_rust_app_loads_its_parts_and_shaders_on_demand() {
@@ -4639,8 +4872,9 @@ mod tests {
         );
         // The parts (including the 16 core control families), the four
         // standard modules, shaders, the WOFF decoder, image header
-        // inspection (`imagesize`), audio, and media session.
-        let every = nsh_base::parts::ALL.len() + nsh_base::parts::CONTROL_PART_NAMES.len() + 9;
+        // inspection (`imagesize`), audio, media session, and the action
+        // keymap.
+        let every = nsh_base::parts::ALL.len() + nsh_base::parts::CONTROL_PART_NAMES.len() + 10;
         assert_eq!(gates(&[("nsh/base", None)]).len(), every);
         let mut computed = uses(&[]);
         computed.computed_import = true;
@@ -4896,6 +5130,83 @@ mod tests {
         assert!(lazy_all_plan.main.iter().any(|g| g == MEDIA_SESSION_GATE));
         assert!(!lazy_all_plan.lazy().contains(&MEDIA_SESSION_GATE));
         assert!(gates.iter().any(|g| g == MEDIA_SESSION_GATE));
+    }
+
+    #[test]
+    fn the_action_keymap_is_linked_only_for_apps_that_use_actions() {
+        // Read as the bundler reads an app's code.
+        let uses = |code: &str| {
+            let mut uses = nsh_bundler::NativeUse::default();
+            uses.add(code, |specifier| specifier.starts_with("nsh"));
+            uses
+        };
+        let plan = |entry: &str, chunks: &[(&str, &str)]| {
+            let mut built = crate::build::rust_root();
+            built.rust_root = false;
+            built.entry_native_use = Some(uses(entry));
+            built.chunks = chunks
+                .iter()
+                .map(|(id, code)| crate::build::BuiltChunk {
+                    id: (*id).to_owned(),
+                    code: String::new(),
+                    bytecode: Vec::new(),
+                    source_map: None,
+                    native_use: Some(uses(code)),
+                })
+                .collect();
+            GatePlan::of(&built)
+        };
+        let main = |plan: &GatePlan| plan.main.iter().any(|g| g == KEYMAP_GATE);
+        let chunk = |plan: &GatePlan, id: &str| {
+            let gates = plan.chunks.get(id);
+            gates.is_some_and(|gates| gates.iter().any(|g| g == KEYMAP_GATE))
+        };
+        let import = r#"import { keymap } from "nsh";"#;
+        let bind = format!(r#"{import} keymap.bind("mod+s", save); keymap.label("mod+s");"#);
+
+        // No `keymap`, or only shortcuts with handlers: left out.
+        for code in [r#"import { mount } from "nsh"; mount(f);"#, &bind] {
+            let plan = plan(code, &[]);
+            assert!(
+                !main(&plan) && !plan.lazy().contains(&KEYMAP_GATE),
+                "{code}"
+            );
+        }
+        // Anything that handles, loads or lists actions, or may.
+        for code in [
+            "keymap.load(table);",
+            r#"keymap.onAction("app::Save", save);"#,
+            r#"keymap.keystrokesFor("app::Save");"#,
+            "keymap[name]();",
+            "const { load } = keymap; load(table);",
+        ] {
+            assert!(main(&plan(&format!("{import} {code}"), &[])), "{code}");
+        }
+        for code in [
+            r#"import * as nsh from "nsh"; nsh.keymap.load(table);"#,
+            r#"import * as nsh from "nsh"; use(nsh);"#,
+            r#"import * as nsh from "nsh"; nsh.keymap.bind("f3", f); const { keymap } = nsh; keymap.load(t);"#,
+            r#"import { keymap } from "nsh"; keymap.bind("f3", f); const m = await import("nsh"); m.keymap.load(t);"#,
+            r#"import { keymap } from "nsh/keymap"; keymap.load(table);"#,
+        ] {
+            assert!(main(&plan(code, &[])), "{code}");
+        }
+
+        // Only a lazy chunk uses actions: a side module that loads with it.
+        let handles = format!(r#"{import} keymap.onAction("app::Save", save);"#);
+        let blank = r#"import { mount } from "nsh"; mount(f);"#;
+        let split = plan(blank, &[("Later.js", &handles), ("Other.js", blank)]);
+        assert!(!main(&split) && chunk(&split, "Later.js") && !chunk(&split, "Other.js"));
+        // The code that binds may name the action that chunk handles.
+        let split = plan(blank, &[("Later.js", &handles), ("Binds.js", &bind)]);
+        assert!(!main(&split) && chunk(&split, "Binds.js"));
+        for later in [
+            handles.as_str(),
+            "const m = await import(name); m.keymap.load(t);",
+        ] {
+            let split = plan(&bind, &[("Later.js", later)]);
+            assert!(main(&split) && !chunk(&split, "Later.js"), "{later}");
+        }
     }
 
     #[test]
@@ -5718,15 +6029,69 @@ mod tests {
     #[test]
     fn the_page_policy_joins_what_it_limits() {
         let some = |s: &str| Some(s.to_owned());
-        assert_eq!(page_policy(None, None), None);
+        assert_eq!(page_policy(None, None, None), None);
         assert_eq!(
-            page_policy(some("'self'"), None),
+            page_policy(some("'self'"), None, None),
             some("connect-src 'self'")
         );
-        assert_eq!(page_policy(None, some("blob:")), some("frame-src blob:"));
         assert_eq!(
-            page_policy(some("'self'"), some("blob:")),
-            some("connect-src 'self'; frame-src blob:")
+            page_policy(None, None, some("blob:")),
+            some("frame-src blob:")
+        );
+        assert_eq!(
+            page_policy(some("'self'"), Some("'self' data:"), some("blob:")),
+            some(
+                "connect-src 'self'; img-src 'self' data:; media-src 'self' data:; frame-src blob:"
+            )
+        );
+    }
+
+    #[test]
+    fn media_is_limited_to_the_declared_hosts() {
+        let caps =
+            |json: serde_json::Value| nsh_core::access::Capabilities::from_json(&json).unwrap();
+        let media = |json: serde_json::Value| media_src(Some(&caps(json)), &[]);
+        assert_eq!(media_src(None, &[]), None);
+        // The app's files and the bytes it has are not requests.
+        assert_eq!(
+            media(serde_json::json!({ "clipboard": true })).as_deref(),
+            Some("'self' blob: data:")
+        );
+        assert_eq!(
+            media(serde_json::json!({ "network": {
+                "hosts": ["cdn.example.com", "*.img.example.com", "localhost:8080"],
+            } }))
+            .as_deref(),
+            Some(
+                "'self' blob: data: http://cdn.example.com:* https://cdn.example.com:* http://*.img.example.com:* https://*.img.example.com:* http://localhost:8080 https://localhost:8080"
+            )
+        );
+        // Images and videos are GET requests over HTTP(S).
+        assert_eq!(
+            media(serde_json::json!({ "network": { "http": [
+                { "host": "a.example.com", "methods": ["GET"], "schemes": ["https"], "port": 8443, "pathPrefix": "/public" },
+                { "host": "upload.example.com", "methods": ["POST"] },
+                { "host": "legacy.example.com", "schemes": ["wss"] },
+                { "host": "::1", "schemes": ["http"], "port": 9877 }
+            ] } }))
+            .as_deref(),
+            Some("'self' blob: data: https://a.example.com:8443 http://[::1]:9877")
+        );
+        assert_eq!(
+            media(serde_json::json!({ "network": { "hosts": ["a.example.com", "*"] } })),
+            None
+        );
+        // The page's host module's hosts join them, as in `connect-src`.
+        let page = page_connect(&["auth.example.com".into()]).unwrap();
+        assert_eq!(
+            media_src(Some(&caps(serde_json::json!({}))), &page).as_deref(),
+            Some("'self' blob: data: http://auth.example.com:* https://auth.example.com:*")
+        );
+        // A web view's own HTML inherits the page's policy, and shows
+        // images of any host.
+        assert_eq!(
+            media(serde_json::json!({ "webview": { "hosts": [] } })),
+            None
         );
     }
 

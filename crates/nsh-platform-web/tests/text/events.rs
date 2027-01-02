@@ -206,6 +206,16 @@ fn a_release_reports_its_button_but_not_one_it_cannot_name() {
 }
 
 #[test]
+fn a_mouse_the_content_came_to_is_at_rest() {
+    let at_rest = |value: serde_json::Value| match payload(EventKind::MouseEnter, value) {
+        Some(EventPayload::Mouse(event)) => event.at_rest,
+        other => panic!("{other:?}"),
+    };
+    assert!(at_rest(json!({ "atRest": true })));
+    assert!(!at_rest(json!({ "atRest": false })));
+}
+
+#[test]
 fn aux_click_reports_named_and_extra_buttons_and_rejects_left_or_invalid() {
     use nsh_core::AuxClickButton;
 
@@ -422,4 +432,18 @@ fn a_key_event_reports_altgraph_as_the_native_backends_do() {
     assert_eq!(&*plain.key, "q");
     assert_eq!(&*plain.code, "KeyQ");
     assert_eq!(plain.timestamp, 7.0);
+}
+
+#[test]
+fn an_edit_keeps_every_bit_of_its_count() {
+    // The first edit of the first value: no `f32` is this number.
+    for count in [(1 << 24) | 1, (0x7f << 24) | 0xff_ffff] {
+        for kind in [EventKind::ChangeText, EventKind::SubmitEditing] {
+            let sent = payload(kind, json!({ "text": "a", "count": count }));
+            let Some(EventPayload::Text { text, count: got }) = sent else {
+                panic!("{kind:?} carries a text: {sent:?}");
+            };
+            assert_eq!((text.as_str(), got), ("a", count));
+        }
+    }
 }

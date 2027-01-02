@@ -288,6 +288,8 @@ pub struct SelectionModel {
     /// The anchor's and the focus's text up to them, as of the last change:
     /// what tells other text put in their place from text that grew.
     before: [String; 2],
+    /// Which end, the later one, includes a trailing view with no copy text.
+    trailing: Option<usize>,
     /// The x (area coordinates) a run of [`Movement::Line`] keeps to.
     goal_x: Option<f32>,
     /// The focus is at the end of a line rather than at the start of the
@@ -675,6 +677,23 @@ impl SelectionModel {
             find(self.keys[0], anchor.text),
             find(self.keys[1], focus.text),
         );
+        // Words came before the view the selection ends after, or the view
+        // is gone: the end goes back to the words selected.
+        let mut shifted = false;
+        if let Some(side) = self.trailing
+            && let Some(at) = [a, f][side]
+            && !texts.content(at).starts_with(self.before[side].as_str())
+        {
+            self.before[side].pop();
+            let end = [anchor, focus][side];
+            let units = self.anchor_unit.iter_mut().flat_map(|(a, b)| [a, b]);
+            for p in [&mut anchor, &mut focus].into_iter().chain(units) {
+                if *p == end {
+                    p.offset -= 1;
+                }
+            }
+            shifted = true;
+        }
         if self.all {
             // Its ends move to the texts that come: one of those may go
             // again. With both gone it is another page.
@@ -693,7 +712,7 @@ impl SelectionModel {
         if replaced(a, &self.before[0]) || replaced(f, &self.before[1]) {
             return self.clear();
         }
-        let moved = a != anchor.text || f != focus.text;
+        let moved = a != anchor.text || f != focus.text || shifted;
         anchor.text = a;
         focus.text = f;
         self.anchor = Some(anchor);
@@ -717,8 +736,12 @@ impl SelectionModel {
         if self.anchor_unit.is_none() {
             self.granularity = Unit::Character;
         }
-        self.remember(texts);
-        moved || self.bounds() != before
+        let moved = moved || self.bounds() != before;
+        // Ends that stayed where they were have the same words up to them.
+        if moved || self.trailing.is_some() {
+            self.remember(texts);
+        }
+        moved
     }
 
     /// Records the keys of the texts the selection is in, and what they say
@@ -734,11 +757,27 @@ impl SelectionModel {
             key(self.anchor_unit.map(|u| u.0)),
             key(self.anchor_unit.map(|u| u.1)),
         ];
-        for (before, end) in self.before.iter_mut().zip([self.anchor, self.focus]) {
+        self.trailing = None;
+        let ends = [self.anchor, self.focus];
+        for (side, (before, end)) in self.before.iter_mut().zip(ends).enumerate() {
             before.clear();
             if let Some(end) = end.filter(|p| p.text < texts.len()) {
                 let content = texts.content(end.text);
-                before.push_str(&content[..byte_offset(content, end.offset)]);
+                let to = byte_offset(content, end.offset);
+                before.push_str(&content[..to]);
+                if to == content.len()
+                    && content.ends_with(OBJECT_REPLACEMENT)
+                    && self.anchor.max(self.focus) == Some(end)
+                    && let Some(text) = texts.attributed(end.text)
+                    && let Some(last) = text.attachments.last()
+                    && last.index + 1 == end.offset
+                    && text
+                        .copy_texts
+                        .last()
+                        .is_none_or(|copy| copy.index != last.index)
+                {
+                    self.trailing = Some(side);
+                }
             }
         }
     }
@@ -3364,6 +3403,95 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_selection_survives_an_append_before_a_trailing_inline_view() {
+        for (attached, stays) in [(false, false), (true, true), (true, false)] {
+            let writing = |s: &str, attached| {
+                let mut text = rich(&[(s, 400, false, None)]);
+                if attached {
+                    text.push_attachment(crate::geometry::size_pt(2.0, 14.0), Default::default());
+                }
+                Rich(vec![(text, None)], 0.0)
+            };
+            let before = writing("The cup is warm.", attached);
+            let after = writing("The cup is warm. Ready.", stays);
+            let start = at(1.0, 5.0);
+            let end = at(1.0, 60.0);
+            for (from, to) in [(end, start), (start, end)] {
+                let mut model = SelectionModel::new();
+                model.press(&before, from, 1, false);
+                model.drag(&before, to);
+                assert_eq!(model.text(&before), "The cup is warm.");
+                let bounds = model.bounds();
+                assert!(!model.texts_changed(&before));
+                assert_eq!(model.bounds(), bounds);
+                model.texts_changed(&after);
+                assert_eq!(
+                    model.text(&after),
+                    "The cup is warm.",
+                    "attached={attached}, stays={stays}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_after_the_growing_paragraph_does_not_cost_it_the_selection() {
+        let page = |words| {
+            let mut text = rich(&[(words, 400, false, None)]);
+            text.push_attachment(crate::geometry::size_pt(2.0, 14.0), Default::default());
+            let time = rich(&[("12:30", 400, false, None)]);
+            Rich(vec![(text, None), (time, None)], 0.0)
+        };
+        let before = page("The cup is warm.");
+        let after = page("The cup is warm. Ready.");
+        let mut model = SelectionModel::new();
+        model.select_range(&before, pos(0, 0), pos(0, 17));
+        assert_eq!(model.text(&before), "The cup is warm.");
+        model.texts_changed(&after);
+        assert_eq!(model.text(&after), "The cup is warm.");
+    }
+
+    #[test]
+    fn a_selection_starting_after_an_inline_view_cannot_take_in_new_words() {
+        let page = |words| {
+            let mut text = rich(&[(words, 400, false, None)]);
+            text.push_attachment(crate::geometry::size_pt(2.0, 14.0), Default::default());
+            Rich(
+                vec![(text, None), (rich(&[("Two.", 400, false, None)]), None)],
+                0.0,
+            )
+        };
+        let before = page("One.");
+        let after = page("One. More.");
+        for (from, to) in [(pos(0, 5), pos(1, 4)), (pos(1, 4), pos(0, 5))] {
+            let mut model = SelectionModel::new();
+            model.select_range(&before, from, to);
+            assert_eq!(model.text(&before), "Two.");
+            model.texts_changed(&after);
+            assert_eq!(model.text(&after), "");
+        }
+    }
+
+    #[test]
+    fn an_inline_view_with_copy_text_is_part_of_the_selected_words() {
+        let mut text = rich(&[("one ", 400, false, None)]);
+        text.copy_texts
+            .push(crate::AttachmentCopyText::new(4, "two"));
+        text.push_attachment(crate::geometry::size_pt(2.0, 14.0), Default::default());
+        let before = Rich(vec![(text, None)], 0.0);
+        let mut model = SelectionModel::new();
+        model.select_range(&before, pos(0, 0), pos(0, 5));
+        assert_eq!(model.text(&before), "one two");
+        let mut text = rich(&[("one more ", 400, false, None)]);
+        text.copy_texts
+            .push(crate::AttachmentCopyText::new(9, "two"));
+        text.push_attachment(crate::geometry::size_pt(2.0, 14.0), Default::default());
+        let after = Rich(vec![(text, None)], 0.0);
+        model.texts_changed(&after);
+        assert!(model.is_empty());
+    }
+
     fn rich(parts: &[(&str, u16, bool, Option<&str>)]) -> AttributedText {
         let mut t = AttributedText::default();
         for &(s, weight, italic, href) in parts {
@@ -3471,6 +3599,160 @@ mod tests {
             ("<b>a$x&lt;1$</b>".to_string(), true)
         );
         assert_eq!(t.copied_html(1..7), (String::new(), false));
+    }
+
+    #[test]
+    fn copied_html_sweep_matches_reference_with_overlapping_links_and_attachments() {
+        let plain = crate::ResolvedTextStyle::default();
+        let bold = crate::ResolvedTextStyle {
+            font_weight: 700,
+            ..plain
+        };
+        let italic = crate::ResolvedTextStyle {
+            italic: true,
+            ..plain
+        };
+        let mut t = AttributedText::default();
+        t.push("hello ", plain);
+        t.push("world\n", bold);
+        t.push("secret", bold.hide());
+        t.copy_texts
+            .push(crate::AttachmentCopyText::new(t.len_utf16(), "<img>"));
+        t.push_attachment(crate::geometry::size_pt(8.0, 8.0), italic);
+        t.push("😀 tail & more", italic);
+        let len = t.len_utf16();
+        // Overlapping links with equal-length tie and shorter inner link, plus duplicate href entry.
+        t.links.push(crate::TextLink {
+            start: 0,
+            end: len,
+            node: 0,
+            events: crate::EventMask::default(),
+            focus_stop: false,
+        });
+        t.links.push(crate::TextLink {
+            start: 2,
+            end: 10,
+            node: 0,
+            events: crate::EventMask::default(),
+            focus_stop: false,
+        });
+        t.links.push(crate::TextLink {
+            start: 2,
+            end: 10,
+            node: 0,
+            events: crate::EventMask::default(),
+            focus_stop: false,
+        });
+        t.links.push(crate::TextLink {
+            start: 6,
+            end: 9,
+            node: 0,
+            events: crate::EventMask::default(),
+            focus_stop: false,
+        });
+        t.link_hrefs.push(crate::text::LinkHref {
+            link: 0,
+            href: "https://outer.example".into(),
+        });
+        t.link_hrefs.push(crate::text::LinkHref {
+            link: 1,
+            href: "https://first-tie.example".into(),
+        });
+        t.link_hrefs.push(crate::text::LinkHref {
+            link: 1,
+            href: "https://ignored-second.example".into(),
+        });
+        t.link_hrefs.push(crate::text::LinkHref {
+            link: 2,
+            href: "https://second-tie.example".into(),
+        });
+        t.link_hrefs.push(crate::text::LinkHref {
+            link: 3,
+            href: "https://inner.example".into(),
+        });
+
+        let (html, formatted) = t.copied_html(0..len);
+        assert!(formatted);
+        assert!(html.contains("https://outer.example"));
+        assert!(html.contains("https://first-tie.example"));
+        assert!(!html.contains("https://second-tie.example"));
+        assert!(!html.contains("https://ignored-second.example"));
+        assert!(html.contains("https://inner.example"));
+        assert!(html.contains("&lt;img&gt;"));
+        assert!(html.contains("<br>"));
+        assert!(!html.contains("secret"));
+    }
+
+    /// `cargo test --release -p nsh-core --lib bench_copied_html_links -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn bench_copied_html_links() {
+        use std::time::Instant;
+
+        let plain = crate::ResolvedTextStyle::default();
+        let bold = crate::ResolvedTextStyle {
+            font_weight: 700,
+            ..plain
+        };
+        let mut t = AttributedText::default();
+        for i in 0..400u32 {
+            let start = t.len_utf16();
+            t.push(
+                "link text and body copy ",
+                if i % 2 == 0 { bold } else { plain },
+            );
+            let end = t.len_utf16();
+            let idx = t.links.len() as u32;
+            t.links.push(crate::TextLink {
+                start,
+                end,
+                node: 0,
+                events: crate::EventMask::default(),
+                focus_stop: false,
+            });
+            t.link_hrefs.push(crate::text::LinkHref {
+                link: idx,
+                href: "https://example.com".into(),
+            });
+        }
+        let len = t.len_utf16();
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            let (s, _) = std::hint::black_box(t.copied_html(0..len));
+            assert!(!s.is_empty());
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / 10.0;
+
+        // A nested link starts or ends at every character boundary.
+        let mut nested = AttributedText::default();
+        nested.push(&"x".repeat(256), plain);
+        for i in 0..128 {
+            nested.links.push(crate::TextLink {
+                start: i,
+                end: 256 - i,
+                ..t.links[i as usize]
+            });
+            nested.link_hrefs.push(t.link_hrefs[i as usize].clone());
+        }
+        let t_nested = Instant::now();
+        for _ in 0..10 {
+            std::hint::black_box(nested.copied_html(0..256));
+        }
+        let nested_us = t_nested.elapsed().as_secs_f64() * 1e6 / 10.0;
+
+        let mut small = AttributedText::default();
+        small.push("Hello, ", plain);
+        small.push("world!", bold);
+        let small_len = small.len_utf16();
+        let t1 = Instant::now();
+        for _ in 0..10_000 {
+            let (s, _) = std::hint::black_box(small.copied_html(0..small_len));
+            assert!(!s.is_empty());
+        }
+        let small_us = t1.elapsed().as_secs_f64() * 1e6 / 10_000.0;
+        println!(
+            "text: copied_html(400 links) {us:.1} us | copied_html(small) {small_us:.3} us | copied_html(nested) {nested_us:.1} us"
+        );
     }
 
     #[test]

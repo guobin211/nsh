@@ -125,6 +125,11 @@ held pointer's moves and release do nothing. With no drag the binding is gone an
 An open overlay's plain Escape comes before every binding, so the compact drawer's `onCancel` cancels a running drag itself
 and stays open; with no drag it dismisses the drawer.
 
+In an area that lays out right to left (`AreaCx::is_rtl`, its own view's direction) the layout's order runs from the
+right, while touches, measured bounds and a resizable group's sizes stay left to right: a bar's slots count from its
+right end, a drop on a group's left half comes after it in the split, and a resized row's sizes go to its children from
+the last. `DockDropIndicator::side` is the side that shows.
+
 The drag watches each strip's scroll offset for its lifetime. Near an edge, the strip under the pointer
 scrolls at a quarter of the editors' edge speed. Each reported offset shifts the measured tabs in page
 coordinates and updates the insertion slot even when the pointer stays still. The clock stops outside
@@ -162,7 +167,16 @@ dock keeps its tree and its size, and reopening restores both.
 The area never exceeds its bounds: its root clips and takes no minimum size from its content, a dock shows at its
 `size` clamped to what the area leaves it (at most the area minus the center's 100 points, as `gpui-base` clamps),
 the docks shrink with the rest when even that does not fit, and the splits' minimum sizes yield when the area is
-smaller than their sum. Every handle (split and dock edge) is `adjustable`, labeled by `handleAccessibilityLabel`. The bottom dock spans the center's column, between the left and right docks, as in `gpui-base`.
+smaller than their sum. Every handle (split and dock edge) is `splitter`, labeled by `handleAccessibilityLabel`.
+A dock edge reports its committed size and configured bounds, with no maximum by default. Resizing the window
+alone sends no new range. `step_dock` clamps each 10-point step to the space available without triggering
+drag-to-close. The edge shares the panel divider's desktop Tab and arrow bindings. Arrows move the edge in
+screen coordinates, so the trailing and bottom docks grow on a move towards the start. By default the bottom
+dock sits beneath the center's column, between the left and right docks, as in `gpui-base`; `bottomDockSpan`
+(`BottomDockSpan`, `gpui-base`'s `DockArea::set_bottom_dock_span`) puts it beneath one side dock as well, or both
+(`dock_area.rs` `regions`: a row of the regions above it in its column). It is a prop, not part of the layout or the
+persisted format, and the compact presentation has no use for it. Another value makes the frames of the regions again;
+the panels move with their keys ("Panels' content"), so they keep their state.
 
 ## Zoom
 
@@ -221,7 +235,7 @@ panel where it was, and the app persists one layout.
   limits are bound to a memo of it, so a change restyles only the panels it moved. Panels without a size have a flex
   basis of 0, so they share the rest evenly whatever their content.
 - A handle is a band (9 points: the boundary's line and 4 points either side, `HANDLE_SIZE` / `HANDLE_PADDING`; 10
-  more each side on touch screens through `hit_slop`) with the resize cursor and the role `adjustable`. It is a
+  more each side on touch screens through `hit_slop`) with the resize cursor and the role `splitter`. It is a
   `group` whose child, the indicator, is the app's (`handleClass` / `handleStyle`, 1 point across and the boundary's
   full length by default, so one class draws a hairline on either axis and the dock's handles share it; and
   `renderHandle` keyed by the handle's index and drawn again on each `ResizeHandleState` change, never per move).
@@ -235,9 +249,19 @@ panel where it was, and the app persists one layout.
   drags are touches too), reads the panels' laid out sizes once as the drag starts, and resizes the panel before the
   handle on every move. Nothing reaches JS until the drag ends: when it changed the sizes, the group reports every
   visible panel's size (`onResize({ sizes })`), each changed panel its own.
+- While a pointer resize drag runs (`Core::drag_resizes` > 0), visible `Scroll` / `List` subtrees keep their laid-out
+  content and only their own frame is updated, and text laid out before the drag keeps its `Text` and its `Frame` size
+  (`Core::hold_text_in_resize` is shared by `flush_text` and `set_frame`): its position still follows its panel, so it
+  is neither re-typeset nor re-rasterized or stretched each move, and only text whose content changes is laid out and
+  emitted during the drag. On release the held text is laid out once at the final width. On macOS a drag owned by a
+  blocking responder (`input.js_block`, as `ResizeHandle`'s band claims) also skips content hover picking and
+  `onMouseMove` during drag moves, keeping the handle's cursor; release picks hover once at where it ends (`input.rs`
+  `hover_frozen`).
 - A panel's `size` is what it wants, within its range: unsized panels share what is left (in proportion to the sizes
   when every panel has one), and when the group is too small the panels shrink (`fixed` ones aside) and come back to
-  their sizes when room returns. A drag gives the panels it moved the user's sizes until the app passes a new `size`;
+  their sizes when room returns. A drag gives the panels it moved the user's sizes until the app passes a new `size`,
+  and pins the others at the sizes they show at (`Entry::pinned`), until a reset, a size of the app's own or a panel shown
+  or hidden;
   only drag ends, keyboard steps, screen readers' steps and double-click resets that change sizes report (`onResize`), never a resize of the group or a panel shown or
   hidden on its own (a main-axis resize of the group during an active drag ends the drag and reports its last applied
   sizes).
@@ -308,7 +332,7 @@ which keeps what the user shows. Where the room is compact one column shows, the
 A group's tab bar has the `"tablist"` role and its tabs the `"tab"` role with their selected state, as `Tab` /
 `Tabs`. Its content frame (the compact center's too) has the `"tabpanel"` role, and every tab of the bar names it
 with `accessibility_controls`: the frame shows the selected tab's panel and hides the others, so one panel element
-per group stands for them all (`tab_group.rs`). A resizable group's handles (the dock's splits too) are `adjustable` elements labeled by the app, valued with
+per group stands for them all (`tab_group.rs`). A resizable group's handles (the dock's splits too) are `splitter` elements labeled by the app, valued with
 the size of the panel before them in its range, with the `increment` / `decrement` actions (VoiceOver's swipes,
 TalkBack's volume keys) moving them 10 points as a drag would. Keyboards do not move them: the core reports keys
 only to inputs and the surface's bindings, and no event says a view other than an input took the focus

@@ -194,10 +194,10 @@ struct Narrow {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Shown {
     /// The rows: the items whose title or a keyword holds the query,
-    /// ignoring case (every item for an empty one), in their order; a
-    /// header before the first shown item of each section (adjacent items
-    /// of the same `group`), none for a section with no item shown or no
-    /// group.
+    /// ignoring case and the spaces around the query (every item for an
+    /// empty one), in their order; a header before the first shown item of
+    /// each section (adjacent items of the same `group`), none for a section
+    /// with no item shown or no group.
     pub(crate) rows: Vec<Row>,
     /// The items shown, `(row, item)`, in order (both increase).
     items: Vec<(u32, u32)>,
@@ -298,6 +298,17 @@ impl Shown {
             .find(|(_, i)| items[*i as usize].value == value)
             .or_else(|| self.enabled.first())
             .map(|(_, i)| *i as usize)
+    }
+}
+
+/// Shows the padding of `scroll`, the scroll view around a list of `rows`,
+/// beyond the first or the last row once the list scrolled to it: a list
+/// scrolls only as far as its own rows go.
+pub(crate) fn show_padding(scroll: ElementRef, row: usize, rows: usize) {
+    if row + 1 == rows {
+        scroll.scroll_to_end(false);
+    } else if row == 0 {
+        scroll.scroll_to_offset(px(0.0), false);
     }
 }
 
@@ -491,6 +502,8 @@ pub(crate) struct Listbox {
     pub(crate) items: Prop<Vec<SelectItem>>,
     pub(crate) searchable: Prop<bool>,
     query_props: Query,
+    /// A controlled query can change and change back before a combobox opens.
+    query_seen: Stored<(Option<SharedString>, u64)>,
     /// What the search field holds, while the app sets no query.
     own_query: Signal<String>,
     /// What the items keep for every query.
@@ -513,6 +526,8 @@ pub(crate) struct Listbox {
     visible: Stored<Option<(usize, usize)>>,
     /// A row to reveal once the list says what is in view.
     reveal: Stored<Option<usize>>,
+    /// The row the list last scrolled to, until it says it is in view.
+    landing: Stored<Option<usize>>,
     /// The list, which scrolls the popup to a row.
     list: ElementRef,
     /// Where the pointer last was over the rows.
@@ -553,7 +568,9 @@ impl Listbox {
             // Without a search field or with filtering off, nothing filters:
             // neither what the field held nor the app's query (as `Command`'s).
             let query = match searchable.get() && filterable.get() {
-                true => crate::fold::fold(&query_of(query, own_query)),
+                // As `Command`'s, without the spaces around it: a phone's
+                // keyboard leaves one after a completed word.
+                true => crate::fold::fold(query_of(query, own_query).trim()),
                 false => String::new(),
             };
             items.with(|items| {
@@ -579,6 +596,7 @@ impl Listbox {
             items,
             searchable,
             query_props: query,
+            query_seen: stored((None, 0)),
             own_query,
             index,
             shown,
@@ -589,6 +607,7 @@ impl Listbox {
             there: stored(false),
             visible: stored(None),
             reveal: stored(None),
+            landing: stored(None),
             list: element_ref(),
             pointer: stored(None),
             pointed: stored(None),
@@ -647,19 +666,26 @@ impl Listbox {
         // The app's query changed while the list is open with its search
         // field (it followed the field, or set its own): as a typed one,
         // the first match.
-        let last = stored(None::<SharedString>);
         effect(move || {
             let now = query.controlled.get();
-            if last.replace(now.clone()) == now
-                || now.is_none()
-                || !lb.open.get()
-                || !lb.searchable.get_untracked()
-            {
+            let changed = lb.query_seen.with(|(seen, revision)| {
+                if *seen == now {
+                    return false;
+                }
+                *seen = now;
+                *revision += u64::from(seen.is_some());
+                seen.is_some()
+            });
+            if !changed || !lb.open.get() || !lb.searchable.get_untracked() {
                 return;
             }
             untracked(|| lb.highlight_first());
         });
         lb
+    }
+
+    pub(crate) fn query_revision(self) -> u64 {
+        self.query_seen.with(|(_, revision)| *revision)
     }
 
     /// The query now (tracked): what the search field shows and the rows
@@ -764,6 +790,7 @@ impl Listbox {
         self.pointer.replace(None);
         self.visible.replace(None);
         self.reveal.replace(None);
+        self.landing.replace(None);
         self.a11y.set(None);
         self.typeahead.with(Typeahead::clear);
         let item = self
@@ -846,13 +873,12 @@ impl Listbox {
                 self.shown
                     .with_untracked(|s| matches!(s.rows.get(r), Some(Row::Header { .. })))
             });
-            self.list.scroll_to_index(
-                header.unwrap_or(row) as u32,
-                Percentage(0.0),
-                px(0.0),
-                false,
-            );
+            let row = header.unwrap_or(row);
+            self.landing.replace(Some(row));
+            self.list
+                .scroll_to_index(row as u32, Percentage(0.0), px(0.0), false);
         } else {
+            self.landing.replace(Some(row));
             self.list
                 .scroll_to_index(row as u32, Percentage(1.0), px(0.0), false);
         }
@@ -861,6 +887,10 @@ impl Listbox {
     /// The rows wholly in view changed.
     fn viewable(self, items: &ViewableItems) {
         self.visible.replace(items.viewable);
+        if let Some(row) = self.landing.replace(None) {
+            let rows = self.shown.with_untracked(|shown| shown.rows.len());
+            show_padding(self.listbox, row, rows);
+        }
         if let Some(visible) = items.viewable
             && let Some(row) = self.reveal.replace(None)
         {
@@ -1467,7 +1497,9 @@ fn widest<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
 /// so they tell none. Rows of no height, unseen and unheard, drawn as the
 /// item with the widest title and the header with the widest are. Of all
 /// the items rather than the ones the query leaves: the list keeps its
-/// width while the user types, as it does while they scroll.
+/// width while the user types, as it does while they scroll. They are in a
+/// view with the list's class and style, whose padding and border the popup
+/// has to fit too.
 ///
 /// It is at least as wide as the trigger (`width`) too. The popup has that
 /// as its minimum already, unless the app's style sets another (`min-w-32`,
@@ -1486,27 +1518,14 @@ fn sizer(
             Some(SelectEntry::of(&items[at], at))
         })
     });
-    let group = computed(move || {
-        lb.items.with(|items| {
-            let at = widest(items.iter().enumerate().filter_map(|(at, item)| {
-                let title = item.group.as_ref()?;
-                let first = at == 0 || items[at - 1].group.as_ref() != Some(title);
-                first.then_some((at, &**title))
-            }))?;
-            Some((items[at].group.clone()?, at))
-        })
-    });
-    let custom_item = computed(move || parts.render_item.with(Option::is_some));
-    let custom_group = computed(move || parts.render_group.with(Option::is_some));
-    let grouped = computed(move || group.with(Option::is_some));
     view()
-        .flex_col()
         .h(px(0.0))
         .overflow_hidden()
         .pointer_events(PointerEvents::None)
         .accessible(false)
         .accessibility_elements_hidden(true)
         .self_stretch()
+        .min_w(move || Length::from(floor.get()))
         .on_layout(move |frame: &Bounds<Points>| {
             inside.set(Some(frame.size.width));
             let sides = frame.origin.x * 2.0;
@@ -1515,38 +1534,58 @@ fn sizer(
                 floor.set(trigger - sides);
             }
         })
-        .child(view().w(move || Length::from(floor.get())))
         .child(
             view()
-                .flex_shrink(0.0)
-                .focusable(false)
-                .app_class(parts.item_class)
-                .inline_style(move || parts.item_style.get())
-                .child(dynamic(move || match custom_item.get() {
-                    true => drawn_item(parts, "sizer", entry),
-                    false => text(move || {
-                        entry.with(|e| e.as_ref().map(|e| e.title.clone()).unwrap_or_default())
-                    })
-                    .into_element(),
-                })),
+                .h(px(0.0))
+                .app_class(parts.list_class)
+                .inline_style(parts.list_style)
+                .child(
+                    view()
+                        .app_class(parts.item_class)
+                        .inline_style(move || parts.item_style.get())
+                        .child(dynamic(move || {
+                            match parts.render_item.with(Option::is_some) {
+                                true => drawn_item(parts, "sizer", entry),
+                                false => text(entry.with(|e| {
+                                    e.as_ref().map(|e| e.title.clone()).unwrap_or_default()
+                                }))
+                                .into_element(),
+                            }
+                        })),
+                )
+                .child(when(
+                    move || {
+                        lb.items
+                            .with(|items| items.iter().any(|i| i.group.is_some()))
+                    },
+                    move || {
+                        let group = computed(move || {
+                            lb.items.with(|items| {
+                                let at =
+                                    widest(items.iter().enumerate().filter_map(|(at, item)| {
+                                        let title = item.group.as_ref()?;
+                                        let first =
+                                            at == 0 || items[at - 1].group.as_ref() != Some(title);
+                                        first.then_some((at, &**title))
+                                    }))?;
+                                Some((items[at].group.clone()?, at))
+                            })
+                        });
+                        view()
+                            .app_class(parts.group_class)
+                            .inline_style(parts.group_style)
+                            .child(dynamic(move || {
+                                match parts.render_group.with(Option::is_some) {
+                                    true => drawn_group(parts, "sizer", group),
+                                    false => text(group.with(|g| {
+                                        g.as_ref().map(|g| g.0.clone()).unwrap_or_default()
+                                    }))
+                                    .into_element(),
+                                }
+                            }))
+                    },
+                )),
         )
-        .child(when(
-            move || grouped.get(),
-            move || {
-                view()
-                    .flex_shrink(0.0)
-                    .focusable(false)
-                    .app_class(parts.group_class)
-                    .inline_style(parts.group_style)
-                    .child(dynamic(move || match custom_group.get() {
-                        true => drawn_group(parts, "sizer", group),
-                        false => text(move || {
-                            group.with(|g| g.as_ref().map(|g| g.0.clone()).unwrap_or_default())
-                        })
-                        .into_element(),
-                    }))
-            },
-        ))
         .into_element()
 }
 

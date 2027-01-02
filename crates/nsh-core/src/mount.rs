@@ -780,6 +780,10 @@ pub struct InputConfig {
     /// suggestions: `None` when the app left `spellCheck` unset
     /// ([`InputConfig::checks_spelling`]).
     pub spell_check: Option<bool>,
+    /// Whether a touch elsewhere has the keyboard make the correction it
+    /// has pending in an editor's sink, before a press acts (iOS).
+    #[doc(hidden)]
+    pub correct_on_press: bool,
     /// Several lines (return inserts a line break).
     pub multiline: bool,
     /// The most characters the user's edits leave (`maxLength`), counted
@@ -892,6 +896,7 @@ impl Default for InputConfig {
             auto_capitalize: AutoCapitalize::Sentences,
             auto_correct: true,
             spell_check: None,
+            correct_on_press: true,
             multiline: false,
             max_length: None,
             editable: true,
@@ -1303,6 +1308,20 @@ pub enum MountItem {
         /// The properties (replace the previous ones).
         props: Box<ViewProps>,
     },
+    /// Which way views are laid out, for GTK and AppKit, which order Tab
+    /// along a row by a view's direction. Sent on Linux and macOS alone,
+    /// once a batch and after the items that make the views, and only for a
+    /// view that cannot be taken to go as the view it shows in: one with a
+    /// `direction`, what shows apart from the view it is in (a dialog, an
+    /// overlay, a `position: fixed` view), and a right-to-left list that is
+    /// not mirrored.
+    ///
+    /// Each is the view; right to left (`Some(true)`), left to right, or as
+    /// the view it shows in (`None`, again); and whether its own children go
+    /// from the left also right to left, unlike what they hold (the cells of
+    /// a list that is not mirrored).
+    #[doc(hidden)]
+    Directions(Vec<(NodeId, Option<bool>, bool)>),
     /// Change the accessibility label of a view whose [`ViewProps`] were
     /// mounted before, and nothing else: a label following app state
     /// changes alone, so the rest is not sent again.
@@ -1334,7 +1353,9 @@ pub enum MountItem {
         /// The text.
         text: String,
         /// The input's edit count this value is based on: the platform drops
-        /// it if the user typed since (see [`crate::EventPayload::Text`]).
+        /// it if the user typed since (the low 24 bits of its own count are
+        /// higher), and takes it as its own count otherwise, also when it
+        /// shows `text` already.
         count: u32,
     },
     /// Where the text of an input goes (inside padding and border).

@@ -27,6 +27,8 @@ mod context;
 mod dev;
 mod encode;
 mod fps;
+#[cfg(feature = "link-gates")]
+mod gates;
 mod gpu;
 mod host;
 mod image_cache;
@@ -35,9 +37,11 @@ mod keymap;
 mod logger;
 mod net;
 pub mod notifications;
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 mod package;
 pub mod permissions;
+#[doc(hidden)]
+pub mod picked_video;
 pub mod picker;
 mod pixels;
 mod presenting;
@@ -134,21 +138,27 @@ fn make_ui_sets(
 /// ([`ui_sets`]). Verifying a package (`NshTrust.openPackage`) and choosing
 /// a downloaded one checks against it, and `NshTrust.getHostProfile` hands
 /// it to Java.
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub(crate) fn host_profile() -> nsh_engine::package::HostProfile {
     nsh_engine::host_profile(&ui_sets())
 }
 
 /// `nsh/base` for a library that exports no sets: every part for JS apps,
 /// which make components by name. A Rust app always exports its sets
-/// ([`ui_sets!`]), so without `js` only the core part is registered and the
+/// ([`ui_sets!`]), so without `js` and `nshs` only the core part is registered and the
 /// linker can drop the components the app never makes.
-#[cfg(feature = "js")]
+#[cfg(all(any(feature = "js", feature = "nshs"), not(feature = "link-gates")))]
 fn fallback_sets() -> Vec<nsh_core::element::Registry> {
     vec![nsh_base::registry()]
 }
 
-#[cfg(not(feature = "js"))]
+/// The parts of `nsh/base` this link of the library has ([`gates`]).
+#[cfg(feature = "link-gates")]
+fn fallback_sets() -> Vec<nsh_core::element::Registry> {
+    vec![gates::registry()]
+}
+
+#[cfg(not(any(feature = "js", feature = "nshs")))]
 fn fallback_sets() -> Vec<nsh_core::element::Registry> {
     vec![nsh_base::registry_of([
         nsh_base::parts::core as nsh_base::parts::Part
@@ -240,6 +250,8 @@ use jni::{JavaVM, sys::jint};
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jint {
     logger::log_panics();
+    #[cfg(feature = "link-gates")]
+    gates::install();
     match java::init(vm) {
         // Chinese and Japanese words for long presses and double taps.
         Ok(()) => {

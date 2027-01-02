@@ -7,7 +7,8 @@ const { Player } = await import('data:text/javascript;base64,' + Buffer.from(sou
 
 // A mouse's pointer fields: no tilt, and the pressure the DOM gives a mouse
 // (0.5 with a button held, else 0).
-const pointer = (pressedButton) => ({ pointerType: 'mouse', pressure: pressedButton ? 0.5 : 0, tiltX: 0, tiltY: 0 });
+const pointer = (pressedButton, atRest = false) =>
+  ({ pointerType: 'mouse', pressure: pressedButton ? 0.5 : 0, tiltX: 0, tiltY: 0, atRest });
 
 test('mouse motion visits nested listeners inside out, including with buttons down, with MouseEvent payloads', () => {
   const root = { parentNode: null, contains: (el) => el === child };
@@ -67,8 +68,8 @@ test('entering and leaving carry the mouse where it is, and a modifier key moves
   player.event = (...args) => sent.push(args);
   player.point = (e) => [e.clientX, e.clientY];
   const none = { control: false, alt: false, shift: false, platform: false };
-  const mouse = (x, y, modifiers = none, pressedButton = null) =>
-    ({ position: { x: x - 10, y: y - 20 }, pagePosition: { x, y }, modifiers, pressedButton, ...pointer(pressedButton) });
+  const mouse = (x, y, modifiers = none, pressedButton = null, atRest = false) =>
+    ({ position: { x: x - 10, y: y - 20 }, pagePosition: { x, y }, modifiers, pressedButton, ...pointer(pressedButton, atRest) });
   player.installMouse(view);
   // Touches neither enter nor leave.
   listeners.pointerenter({ pointerType: 'touch', clientX: 15, clientY: 25, buttons: 1 });
@@ -81,7 +82,7 @@ test('entering and leaving carry the mouse where it is, and a modifier key moves
   player.hover = [30, 40];
   player.hoverButtons = 0;
   player.modifiersChanged({ key: 'Shift', shiftKey: true });
-  assert.deepEqual(sent, [[4, 'onMouseMove', mouse(30, 40, { ...none, shift: true })]]);
+  assert.deepEqual(sent, [[4, 'onMouseMove', mouse(30, 40, { ...none, shift: true }, null, true)]]);
   sent.length = 0;
   // Not while a button is down, nor for other keys or repeats.
   player.hoverButtons = 1;
@@ -96,6 +97,23 @@ test('entering and leaving carry the mouse where it is, and a modifier key moves
   // Once it left, a modifier key moves nothing there.
   player.modifiersChanged({ key: 'Shift', shiftKey: false });
   assert.equal(sent.length, 0);
+  // A scroll or an update brings the view under the mouse where it rests: with
+  // a tooltip it hears the mouse's first move, listening or not.
+  view._events.delete('onMouseMove');
+  player.mouseTracked.clear();
+  let x = 30;
+  for (const tooltip of [false, true]) {
+    if (tooltip) view._events.add('firstMove');
+    listeners.pointerenter({ pointerType: 'mouse', clientX: x, clientY: 40, buttons: 0 });
+    assert.deepEqual(sent, [[4, 'onMouseEnter', mouse(x, 40, none, null, true)]]);
+    sent.length = 0;
+    for (const clientX of [x, x + 1, x + 2]) player.mouseMoved({ pointerType: 'mouse', clientX, clientY: 40, buttons: 0 });
+    assert.deepEqual(sent, tooltip ? [[4, 'onMouseMove', mouse(x + 1, 40)]] : []);
+    sent.length = 0;
+    listeners.pointerleave({ pointerType: 'mouse', clientX: 5, clientY: 50, buttons: 0 });
+    sent.length = 0;
+    player.hover = [x, 40];
+  }
   delete globalThis.document;
   delete globalThis.getComputedStyle;
 });
@@ -170,6 +188,72 @@ test('mouse up names the released button, and a number no button has reports not
   sent.length = 0;
   player.mouseUp({ ...event, button: 5 });
   assert.equal(sent.length, 0, 'a button number the map does not know reports nothing');
+  delete globalThis.document;
+  delete globalThis.getComputedStyle;
+});
+
+test('a view that heard a button go down hears it released anywhere, once', () => {
+  const root = { parentNode: null, contains: (el) => [outer, child, other].includes(el) };
+  const mkView = (_id, parentNode, events) => ({ _id, parentNode, _events: new Set(events), getBoundingClientRect: () => ({ left: 0, top: 0 }) });
+  const outer = mkView(2, root, ['onMouseUp']);
+  const child = mkView(3, outer, ['onMouseDown', 'onMouseUp']);
+  const other = mkView(4, root, ['onMouseUp']);
+  globalThis.getComputedStyle = () => ({ transform: 'none', width: '100px', height: '100px' });
+  const player = Object.create(Player.prototype);
+  player.root = root;
+  let sent = [];
+  player.event = (id, kind, e) => sent.push([id, kind, e.button, e.pressedButton]);
+  player.point = (e) => [e.clientX, e.clientY];
+  const over = (el) => (globalThis.document = { elementFromPoint: () => el });
+  const event = (button, buttons, target) => ({ pointerType: 'mouse', pointerId: 1, clientX: 5, clientY: 5, button, buttons, target });
+  const take = () => { const all = sent; sent = []; return all; };
+
+  over(child);
+  player.buttonDown(event(1, 4, child));
+  assert.deepEqual(take(), [[3, 'onMouseDown', 'middle', 'middle']]);
+  // Over the view: once, as without the press.
+  player.mouseUp(event(1, 0, child));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'middle', null], [2, 'onMouseUp', 'middle', null]]);
+
+  // Two buttons, one released over another view, one outside the app.
+  player.buttonDown(event(0, 1, child));
+  player.buttonDown(event(2, 3, child));
+  take();
+  over(other);
+  player.mouseUp(event(2, 1, child));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'right', 'left'], [4, 'onMouseUp', 'right', 'left']]);
+  over(null);
+  player.mouseUp(event(0, 0, null));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'left', null]]);
+  player.mouseUp(event(0, 0, null));
+  assert.deepEqual(take(), []);
+
+  // Two held, one let go where no event came: the next move tells.
+  player.buttonDown(event(1, 4, child));
+  player.buttonDown(event(2, 6, child));
+  take();
+  player.buttonsLost(event(-1, 4, null));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'right', 'middle']]);
+  player.buttonsLost(event(-1, 4, null));
+  assert.deepEqual(take(), []);
+
+  // The browser takes the mouse; a removed view hears nothing.
+  player.buttonDown(event(1, 4, child));
+  take();
+  player.buttonsLost(event(-1, 0, null));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'middle', null]]);
+  // The browser kept a release, and the next press comes before any move.
+  player.buttonDown(event(2, 2, child));
+  take();
+  over(other);
+  player.buttonDown(event(2, 2, other));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'right', 'right']]);
+  over(null);
+  player.buttonDown(event(1, 4, child));
+  take();
+  child._removing = true;
+  player.mouseUp(event(1, 0, null));
+  assert.deepEqual(take(), []);
   delete globalThis.document;
   delete globalThis.getComputedStyle;
 });

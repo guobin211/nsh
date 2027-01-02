@@ -84,6 +84,7 @@ While the user drags a handle, the group moves the room between the panels in th
   passing over `fixed` ones.
 - Shrinking it below its `minSize` takes room from the panels before it.
 - No panel grows beyond its `maxSize`, and the panels never add up to more than the group.
+- Every other panel stays at the size it shows at, in a group that stretches or shrinks its panels too.
 
 When a drag ends having changed the sizes, the group reports every visible panel's size, in the order they are laid
 out (`onResize` on the group), and each panel whose size changed reports its own (`onResize` on the panel). Double-click
@@ -137,7 +138,12 @@ the whole drag, wherever the pointer goes.
 </ResizablePanelGroup>
 ```
 
-`disabled` keeps every handle where it is (a locked layout).
+`disabled` keeps every handle where it is (a locked layout). Tab passes over a control `renderHandle` draws in it, as
+in any disabled view.
+
+While you drag a handle with the mouse, NSH keeps the handle's cursor and pauses hover changes on the content under
+the pointer. Text in a panel keeps its line breaks and glyph shape during the drag. It wraps to the new width when
+you release.
 
 ## Props
 
@@ -192,7 +198,7 @@ the whole drag, wherever the pointer goes.
 
 ## Accessibility
 
-- Each handle is an adjustable element for screen readers, with `handleAccessibilityLabel` as its label. Its value
+- Each handle is a `"splitter"` for screen readers, with `handleAccessibilityLabel` as its label. Its value
   is the size of the panel before it, within that panel's `minSize` and `maxSize`.
 - Swiping up or down on a handle with VoiceOver, or TalkBack's volume keys, moves it 10 points, as a drag would; the
   group reports it with `onResize`. A `disabled` group's handles stay where they are.

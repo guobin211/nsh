@@ -183,8 +183,9 @@ pub struct TestRun {
     pub target: Option<HostTarget>,
     /// The web page's host module (`nsh.json` `web.host`, exporting
     /// `createHost(player)`): each app opened headless gets one of its own,
-    /// which answers its `nsh/host` calls and sends its events, and
-    /// `host.available()` is true. `None`: the apps have no host.
+    /// which answers its `nsh/host` calls, may take the URLs it opens and
+    /// sends its events, and `host.available()` is true. `None`: the apps
+    /// have no host.
     pub page_host: Option<PathBuf>,
 }
 
@@ -607,6 +608,13 @@ fn drive(
         config,
         move || {
             CURRENT.set(Some(vm_session));
+            nsh_core::time::set_performance_now(|| {
+                let now = Session::current().and_then(|session| session.performance_now());
+                now.unwrap_or_else(|error| {
+                    log::error!(target: "js", "{error}");
+                    None
+                })
+            });
             ApproxTextEngine
         },
         sink,
@@ -623,6 +631,11 @@ fn drive(
                             .stack
                             .take()
                             .map(|stack| nsh_engine::symbolicate(map, &stack));
+                    }
+                    #[cfg(feature = "nshs")]
+                    if source_map.is_none() {
+                        let stack = failure.stack.take();
+                        failure.stack = stack.map(|stack| crate::nshs::own_frames(&stack));
                     }
                     if failure.location.is_none() {
                         failure.location = failure.stack.as_deref().and_then(extract_location);
@@ -651,7 +664,7 @@ fn drive(
 /// other members, `timeOrigin` included, stay the system's. It runs after
 /// the test file's top level (the file is imported first), so the file
 /// reads `performance.now()` as its tests run.
-const PERFORMANCE: &str = "{\n  const system = globalThis.performance;\n  const now = () => performanceNow() ?? system.now();\n  globalThis.performance = Object.create(system, { now: { value: now, enumerable: true } });\n}\n";
+pub(crate) const PERFORMANCE: &str = "{\n  const system = globalThis.performance;\n  const now = () => performanceNow() ?? system.now();\n  globalThis.performance = Object.create(system, { now: { value: now, enumerable: true } });\n}\n";
 
 /// The test file bundled under the entry made for it, and compiled: the
 /// VM's app, its source map and the directory its assets are named from.
@@ -726,7 +739,7 @@ fn entry_path(work_dir: &Path, file: &Path) -> PathBuf {
 /// normalized paths (`//...` / `//?/UNC/...`) are treated as external URLs by
 /// Rolldown, so cross-root UNC targets keep native backslash UNC form
 /// (`\\server\share\...`) with any verbatim `\\?\UNC\` prefix stripped.
-fn import_specifier(from_dir: &Path, to_file: &Path) -> String {
+pub(crate) fn import_specifier(from_dir: &Path, to_file: &Path) -> String {
     if let Some(rel) = relative_import(from_dir, to_file) {
         return rel;
     }
@@ -796,8 +809,8 @@ fn relative_import(from_dir: &Path, to_file: &Path) -> Option<String> {
 /// Resolves a relative POSIX import specifier (from [`import_specifier`])
 /// against `base_dir` lexically before canonicalizing, because Win32 verbatim
 /// paths (`\\?\...`) do not normalize `..` or `/` themselves.
-#[cfg(feature = "bundle")]
-fn resolve_import_specifier(base_dir: &Path, spec: &str) -> PathBuf {
+#[cfg(any(feature = "bundle", feature = "nshs"))]
+pub(crate) fn resolve_import_specifier(base_dir: &Path, spec: &str) -> PathBuf {
     if spec.starts_with("./") || spec.starts_with("../") {
         let mut resolved = base_dir.to_path_buf();
         for part in spec.split('/') {
@@ -985,7 +998,7 @@ pub(crate) struct Session {
     /// started, on a host `None`. What `performance.now()` reads in the
     /// test file ([`Session::performance_now`]).
     clocks: Mutex<Vec<(OpenApp, Option<AppClock>)>>,
-    /// The time platform hosts took to start.
+    /// The time apps took to build and platform hosts to start.
     starts: Starts,
     events: Sender<Event>,
     /// The file's top level ended and its tests run: before, an
@@ -994,9 +1007,10 @@ pub(crate) struct Session {
     running: AtomicBool,
 }
 
-/// The time spent starting platform hosts, which is not the test's: how long
-/// a simulator takes to launch an app says nothing of the app, and a start
-/// has a limit of its own ([`StartHost`]).
+/// The time spent building apps and starting platform hosts, which is not the
+/// test's. How long an app takes to compile (on nshs, its turn to compile
+/// too) or a simulator to launch it says nothing of the app, and a start has
+/// a limit of its own ([`StartHost`]); a build has none.
 #[derive(Default)]
 struct Starts(Mutex<StartTimes>);
 
@@ -1009,22 +1023,31 @@ struct StartTimes {
 }
 
 impl Starts {
-    /// Runs `start`, a host's.
+    /// Runs `start`, an app's build or a host's start.
     fn time<T>(&self, start: impl FnOnce() -> T) -> T {
+        /// Ends the start it counts, one that panicked too: counted on, no
+        /// test of the file would run out of time again.
+        struct Ends<'a>(&'a Starts);
+
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                let mut times = self.0.times();
+                if let Some((count, since)) = times.under_way {
+                    times.under_way = (count > 1).then_some((count - 1, since));
+                    if times.under_way.is_none() {
+                        times.past += since.elapsed();
+                    }
+                }
+            }
+        }
+
         {
             let mut times = self.times();
             let (count, since) = times.under_way.unwrap_or((0, Instant::now()));
             times.under_way = Some((count + 1, since));
         }
-        let result = start();
-        let mut times = self.times();
-        if let Some((count, since)) = times.under_way {
-            times.under_way = (count > 1).then_some((count - 1, since));
-            if times.under_way.is_none() {
-                times.past += since.elapsed();
-            }
-        }
-        result
+        let _ends = Ends(self);
+        start()
     }
 
     /// The time so far, the starts under way included.
@@ -1067,7 +1090,7 @@ impl Session {
         // A bundle's assets are named from its app's directory (an entry
         // below it, `tests/SubApp.tsx`, too); a Rust root's files are its
         // crates', by name.
-        let (app, dir) = match self.build(&path)? {
+        let (app, dir) = match self.starts.time(|| self.build(&path))? {
             Built::Js {
                 bundle,
                 source_map,
@@ -1216,6 +1239,8 @@ impl Session {
             host.attach(app.engine().control());
             let poster = host.clone();
             app.on_host_post(move |name, args| poster.post(name, args));
+            let opener = host.clone();
+            app.on_open_url(move |id, url, opens| opener.open_url(id, url, opens));
             app.on_host_call(move |id, name, args| host.call(id, name, args));
         }
         if let Some(out) = &self.run.trace {
@@ -1925,7 +1950,7 @@ impl Closed {
 }
 
 /// Calls `body`, `what` (the test, a hook), bounded by `timeout` without the
-/// time hosts took to start meanwhile; the screen of the failure is the
+/// time builds and hosts' starts took meanwhile; the screen of the failure is the
 /// caller's.
 async fn run(
     body: &Callback,

@@ -123,6 +123,93 @@ fn IconMenus() -> impl IntoElement {
     view()
 }
 
+#[component]
+fn QuitMenu() -> impl IntoElement {
+    set_application_menu(vec![MenuItem::submenu(
+        "File",
+        [
+            MenuItem::role(MenuRole::Quit),
+            MenuItem::role(MenuRole::Quit).shortcut("mod+shift+q"),
+        ],
+    )]);
+    view()
+}
+
+#[component]
+fn QuitMenuWithTheKeyTaken() -> impl IntoElement {
+    set_application_menu(vec![MenuItem::submenu(
+        "File",
+        [
+            MenuItem::role(MenuRole::Quit),
+            MenuItem::new("Close Project").shortcut("ctrl+q"),
+        ],
+    )]);
+    view()
+}
+
+/// A key the app gave another item is not Quit's as well.
+#[test]
+fn quit_leaves_a_key_the_app_gave_another_item() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: Os::Linux,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<QuitMenuWithTheKeyTaken>());
+    let batch = c.commit().unwrap();
+    let menu = batch
+        .items
+        .iter()
+        .filter_map(desktop)
+        .find_map(|c| match c {
+            DesktopCommand::SetMenu(Some(items)) => Some(items.clone()),
+            _ => None,
+        });
+    let mut keys = Vec::new();
+    Item::each_action(&menu.expect("the menu"), &mut |a| {
+        keys.push(a.shortcut.as_ref().map(crate::desktop::Shortcut::label));
+    });
+    assert_eq!(keys, [None, Some("Ctrl+Q".to_owned())]);
+}
+
+/// A Quit item without a shortcut of its own gets the platform's: none on
+/// Windows, where Alt+F4 closes the window it is pressed in.
+#[test]
+fn quit_has_the_key_that_quits_on_each_platform() {
+    use crate::{desktop::Shortcut, platform::Idiom};
+    let keys = |os, idiom| {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os,
+            idiom,
+            ..Default::default()
+        });
+        c.mount_root(&Root::of::<QuitMenu>());
+        let batch = c.commit().unwrap();
+        let menu = batch
+            .items
+            .iter()
+            .filter_map(desktop)
+            .find_map(|c| match c {
+                DesktopCommand::SetMenu(Some(items)) => Some(items.clone()),
+                _ => None,
+            });
+        let mut keys = Vec::new();
+        Item::each_action(&menu.expect("the menu"), &mut |a| {
+            keys.push(a.shortcut.as_ref().map(Shortcut::label));
+        });
+        assert!(keys[1].is_some(), "its own stays: {keys:?}");
+        keys[0].clone()
+    };
+    let is = |key: &str| Some(key.to_owned());
+    assert_eq!(keys(Os::Windows, Idiom::Desktop), None);
+    assert_eq!(keys(Os::Linux, Idiom::Desktop), is("Ctrl+Q"));
+    assert_eq!(keys(Os::MacOs, Idiom::Desktop), is("Win+Q"));
+    // A terminal app has one window, which Alt+F4 closes.
+    assert_eq!(keys(Os::Windows, Idiom::Terminal), is("Alt+F4"));
+    assert_eq!(keys(Os::Linux, Idiom::Terminal), is("Alt+F4"));
+}
+
 #[test]
 fn menu_labels_follow_the_language_the_app_shows() {
     use crate::platform::{Languages, Locale};
@@ -171,6 +258,14 @@ fn menu_labels_follow_the_language_the_app_shows() {
     let labels = labels_in(&first.commit().unwrap()).unwrap();
     assert_eq!(labels.label(MenuRole::Copy), "コピー");
     assert_eq!(labels.edit_menu.as_deref(), Some("編集"));
+
+    // The other desktops have labels of their own for some roles.
+    for os in [Os::Windows, Os::Linux] {
+        env.os = os;
+        first.set_environment(env);
+        let labels = labels_in(&first.commit().unwrap()).unwrap();
+        assert_eq!(labels.label(MenuRole::Zoom), "最大化", "{os:?}");
+    }
 
     // Mobile platforms use the system's own menus.
     env.os = Os::Ios;
@@ -566,7 +661,7 @@ fn rust_menus_expand_inline_sections_before_the_platform() {
 fn rust_menus_do_nothing_off_desktops() {
     let mut c = core();
     c.set_environment(crate::element::Environment {
-        os: Os::Ios,
+        os: Os::Android,
         ..Default::default()
     });
     c.mount_root(&Root::of::<Menus>());
@@ -575,6 +670,37 @@ fn rust_menus_do_nothing_off_desktops() {
         c,
         DesktopCommand::SetMenu(_) | DesktopCommand::PopupMenu { .. }
     )));
+}
+
+/// An iPad shows the application menu and its shortcuts: iOS gets the menu, with `mod` as Command, and a choice runs its handler.
+#[test]
+fn a_rust_application_menu_reaches_ios() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: Os::Ios,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<Menus>());
+    let batch = c.commit().unwrap();
+    let action = batch
+        .items
+        .iter()
+        .filter_map(desktop)
+        .find_map(|command| match command {
+            DesktopCommand::SetMenu(Some(items)) => match &items[0] {
+                Item::Submenu { items, .. } => match &items[0] {
+                    Item::Action(action) => Some(action.clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the menu");
+    let shortcut = action.shortcut.expect("its shortcut");
+    assert!(shortcut.meta && shortcut.shift && !shortcut.ctrl);
+    let id = PayloadValue::Number(f64::from(action.id));
+    assert!(menu_event(&mut c, vec![("id", id)]));
 }
 
 /// A row whose press shows a context menu, under the row's owner, and

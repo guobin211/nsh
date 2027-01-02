@@ -45,6 +45,9 @@ public final class DevActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        // Made again (a configuration change, its process killed), it is the one that runs the app, whatever opened it.
+        if (state == null && AppTask.leavesToFirst(this)) return;
+        setIntent(AppTask.opened(getIntent()));
         edgeToEdge(this);
         // Made again for a configuration change (as AppActivity): the app keeps running.
         Object last = getLastNonConfigurationInstance();
@@ -70,6 +73,8 @@ public final class DevActivity extends Activity {
         } else {
             view = new NshView(new android.content.MutableContextWrapper(this), trace);
         }
+        // The platform test agent's own components (reserved names) for `nsh test` sessions.
+        if (getIntent().getBooleanExtra("testSession", false)) TestAgent.registerComponents(view);
         // An app on its own, not a module embedded in another app: no limits.
         view.useStandaloneLimits();
         view.ownSystemBars();
@@ -122,8 +127,9 @@ public final class DevActivity extends Activity {
     protected void onNewIntent(android.content.Intent intent) {
         super.onNewIntent(intent);
         if (view != null) {
-            view.handleNotificationIntent(intent);
-            view.handleUrlSchemeIntent(intent);
+            android.content.Intent opened = AppTask.opened(intent);
+            view.handleNotificationIntent(opened);
+            view.handleUrlSchemeIntent(opened);
         }
     }
 
@@ -142,9 +148,9 @@ public final class DevActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (isChangingConfigurations() && view.canMove()) {
+        if (view != null && isChangingConfigurations() && view.canMove()) {
             view.leaveActivity();
-        } else {
+        } else if (view != null) {
             view.destroy();
             if (trust != null) trust.close();
         }
@@ -201,7 +207,7 @@ public final class DevActivity extends Activity {
             // Both bars, as above: the navigation bar's buttons are drawn
             // over the app (edge to edge), so they follow its mode too.
             int light = LegacySystemBars.LIGHT_BARS;
-            LegacySystemBars.setLightBars(activity.getWindow().getDecorView(), dark ? 0 : light, light);
+            LegacySystemBars.setFlags(activity.getWindow().getDecorView(), dark ? 0 : light, light);
         }
     }
 }

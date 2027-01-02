@@ -237,7 +237,7 @@ fn heart(size: f32, color: Rgba) -> impl IntoElement {
 }
 ```
 
-A `Path2D` has the same path methods as the context (`moveTo`, `arc`, `roundRect`, ...) and `addPath(other)`. `new Path2D(other)` copies a path.
+A `Path2D` has the same path methods as the context (`moveTo`, `arc`, `roundRect`, ...) and `addPath(other)`. `new Path2D(other)` copies a path. Both throw a `RangeError` when the path would grow past the canvas limit of the app (about 8 million recorded numbers when it sets none).
 
 ## Gradients
 
@@ -531,6 +531,7 @@ canvas(move || {
 - Each drawing re-records everything. Keep the work proportional to what is shown, and keep data that changes every frame in animated values rather than signals.
 - Split a drawing that has a static part and a frequently changing part into two canvases stacked on top of each other, so only one redraws.
 - Inside a zooming scroll view, canvases are drawn again at the zoomed resolution when the zoom ends.
+- For thousands of items that the user pans and zooms, use a `gpuView`: [Large scenes that pan and zoom](./coding-guides.md#large-scenes-that-pan-and-zoom).
 
 ## Related
 

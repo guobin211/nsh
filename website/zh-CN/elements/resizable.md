@@ -74,6 +74,7 @@ fn workspace() -> impl IntoElement {
 - 放大手柄前面的面板，会从手柄后面的面板取得空间，从最近的开始，每个最多缩到它的 `minSize`，并跳过 `fixed` 面板。
 - 把它缩到 `minSize` 以下，会从它前面的面板取得空间。
 - 任何面板都不会超过它的 `maxSize`，所有面板加起来也不会超过分组。
+- 其他面板保持当前显示的尺寸，在拉伸或压缩了面板的分组里也一样。
 
 拖动结束、双击重置、按方向键或用屏幕阅读器调整手柄后，如果尺寸发生变化，分组通过 `onResize` 按布局顺序报告各个可见面板的尺寸。尺寸有变化的面板也通过自己的 `onResize` 报告。窗口大小变化或面板显隐本身不会发出报告。主轴尺寸变化若打断了拖动，分组会报告拖动结束时已应用的尺寸。
 
@@ -109,7 +110,9 @@ fn workspace() -> impl IntoElement {
 </ResizablePanelGroup>
 ```
 
-`disabled` 让所有手柄保持不动（锁定的布局）。
+`disabled` 让所有手柄保持不动（锁定的布局）。与其他禁用的视图一样，Tab 会跳过 `renderHandle` 在手柄里绘制的控件。
+
+用鼠标拖动手柄时，光标保持为手柄的调整大小光标，指针下方内容不触发悬停变化。面板内的文字在拖动过程中保持原来的折行和字形，不会拉伸变形，松开鼠标后再按新宽度折行。
 
 <a id="props"></a>
 
@@ -172,7 +175,7 @@ fn workspace() -> impl IntoElement {
 
 ## 无障碍
 
-- 每个手柄对屏幕阅读器来说是一个可调节的元素，`handleAccessibilityLabel` 是它的标签。它的值是它前面那个面板的尺寸，范围是那个面板的 `minSize` 到 `maxSize`。
+- 每个手柄对屏幕阅读器来说是一个 `"splitter"` 元素，`handleAccessibilityLabel` 是它的标签。它的值是它前面那个面板的尺寸，范围是那个面板的 `minSize` 到 `maxSize`。
 - 用 VoiceOver 在手柄上向上或向下轻扫，或使用 TalkBack 的音量键，会让它移动 10 点，与拖动效果相同；分组通过 `onResize` 报告。`disabled` 分组的手柄保持不动。
 - 在 Windows、Linux 和桌面浏览器中，Tab 可聚焦启用的手柄。拖动手柄也可能使其获得键盘焦点。左右键移动竖直分隔条，上下键移动水平分隔条。每次最多移动 10 点，并遵守面板的尺寸限制。长按方向键会重复调整，`onResize` 报告每一次实际尺寸变化。可以在 `handleClass` 中使用 `group-focus-visible:` 来显示键盘焦点。
 - 在原生 macOS 上，Tab 在分隔条两侧的控件之间移动。可通过拖动分隔条或使用 VoiceOver 调整面板尺寸。

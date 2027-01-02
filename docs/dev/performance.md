@@ -4,6 +4,290 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+HTML copy sweep and sticky lookups (`nsh-core` `text.rs`, `core/{list,sticky}.rs`, 2027-01-02, Linux x86-64,
+release without LTO, `codegen-units = 16`, one pinned CPU, against `d18c2aca7`): `copied_html` compares up to
+8 links in the range one by one, and pre-indexes the hrefs of more and sweeps `each_shown` monotonically with a
+min-heap of active links; `ListState::active_sticky_index` hoists `blocks().body`, checks the first 8 headers in
+order and then at doubling distances when gaps are nonnegative, so near-top scrolling stays fast while deep
+offsets take O(log k) probes, and gives
+`update_window_for_turn` the previous sticky index in O(1); `update_sticky_views` sorts ranges once, walks
+groups in lockstep, and reuses `self.sticky_scrollers` and `scroll.view_sticky` without per-scroller
+allocations when unchanged. Medians of five alternating pairs, taken before the two one-by-one steps were added:
+
+| Case | Before | After | Speedup |
+|---|---:|---:|---:|
+| `copied_html(400 links)` | 2200.6 µs | 36.0 µs | 61.1× |
+| `copied_html(small)` | 0.142 µs | 0.103 µs | 1.38× |
+| `copied_html(nested)` | 162.0 µs | 5.5 µs | 29.5× |
+| `active_sticky_20k` | 719244.4 µs | 1350.8 µs | 532× |
+| `top_every20_x20k` (row 0, 2,000 headers) | 4651.9 µs | 4582.0 µs | 1.02× |
+| `top_every1_x20k` (row 0, 2,000 headers) | 4641.9 µs | 4506.5 µs | 1.03× |
+| `end_every1_x20k` (end, 2,000 headers) | 145436.1 µs | 5377.5 µs | 27.1× |
+| `mixed_end_x20k` (measured, end, 2,000 headers) | 918506.9 µs | 14226.0 µs | 64.6× |
+| `update_sticky_views_1x4_x20k` | 2554.4 µs | 1609.0 µs | 1.59× |
+| `update_sticky_views_300x4_x20` | 2673.0 µs | 596.9 µs | 4.48× |
+
+In-place `each` placeholder replacement (`nsh-core` `core/{classes,style,tree}.rs`, 2027-01-01, Linux x86-64,
+release without LTO, 16 codegen units, one pinned CPU). Medians of 12 runs per build, rotating the order
+of `799e35712`, `7d57ad1ee` and the revision sharing the row's restyle. Replacing 40 of 200 settled rows
+with `odd:` and `space-y-2` takes `position_work` from 8,000 to 0. In `bench_each_placeholder_replace`,
+replacing ten of 50 rows with `odd:`, `rtl:`, `group-data-open:` and `@xs:` takes 59.96 → 62.99 → 43.61 µs
+per commit (842,335 → 816,682 → 638,230 user-space instructions). The last two builds resolve the row's
+classes four times and once respectively after creation. For ten of 2,000 rows with `odd:` and spacing,
+the times are 430 → 387 → 389 µs, or 481 → 398 → 393 µs with a container query. One plain row among
+2,000 takes 300 → 301 → 302 µs. One `odd:` row on an even place needs the restyle the baseline skipped,
+about 4,900 additional instructions (2.03% at 50 rows, 0.06% at 2,000). A row whose place changes nothing
+its classes read (`odd:` on an odd place, `last:` at the end) is not restyled and costs no more than the
+baseline. Debug counter trace, one run each on `7d57ad1ee` and this revision, 872 → 701 µs per commit,
+both 50 ops, 50 mount items and 15 nodes.
+
+Terminal layout (`nsh-core` `terminal_layout.rs`, Linux x86-64, release without LTO, 16 codegen units,
+against `433395111`). Nine alternating pairs on one CPU. The terminal now walks icon layers and label groups
+once per query and asks each parent once for both edges (since #9406 a parent hands them down). Grid placement
+reuses the track sizes for cumulative ends. With 2,000 items, `compute` took 492.6 → 446.8 µs for 20 columns and
+560.7 → 440.9 µs for 200 columns.
+At depth 16 the icon case took 1,971 → 1.87 µs and the band reach case took 39,176 → 7.20 µs.
+
+Median `Core::commit` times on an 8×16 pt cell grid, resizing between 320 and 640 pt. Allocation counts
+(including reallocations) stayed the same on both builds.
+
+| Terminal screen | Mount, µs | Resize, µs | Allocations, mount / resize |
+| --- | ---: | ---: | ---: |
+| Four icon buttons and a text button | 37.79 → 34.27 | 8.66 → 6.93 | 101 / 16 |
+| Five fields and a submit button | 72.46 → 66.88 | 17.70 → 15.25 | 297 / 38 |
+| 3×2 cards | 63.27 → 60.28 | 18.81 → 17.05 | 294 / 54 |
+| Eight menu items | 99.08 → 83.89 | 32.17 → 25.69 | 451 / 92 |
+| Eight nested boxes | 89.75 → 61.21 | 29.65 → 19.33 | 188 / 46 |
+
+The debug counter trace (`nsh test examples/counter/App.tsx --trace`) took 622 → 605 µs per commit
+in one run per build, both with 50 ops, 50 mount items and 15 nodes. It uses the regular layout path.
+
+Split drags on macOS: skip window-server overlay-area round trips on batches that do not move windows, pause content
+hover during a drag a blocking responder owns, and keep held text's `Frame` size (`nsh-platform-macos` `popup.rs`,
+`input.rs`, `window.rs`, `nsh-core` `core/layout.rs`, `core/frames.rs`, 2026-12-29, Apple M3 Pro, macOS 26.6.2, release
+except the `nsh test` and `jank.py` rows, against `a893f8984`).
+
+Three costs sat on every mouse move of a panel handle:
+
+- `Surface::apply_batch` ends with `popup::sync` → `tell_areas` → `work_area`, which read `NSScreen.visibleFrame` on
+  every batch even when nothing about the window's screen area changed. On macOS 26 `visibleFrame` is a synchronous
+  WindowServer `mach_msg` round trip: `sample` of the baseline host during a drag had 502 of 732 main-thread samples in
+  `Surface::drain` on that stack. `tell_areas` now skips `work_area` while a cached area's key (`window.frame`, root
+  frame, screen pointer, window level, kept in `RootArea.key`) matches and the area is not marked dirty; `window_moved`
+  marks it dirty and `window::screens_changed` calls `window_moved` so Dock and display changes still recompute it.
+- Drag moves ran `hover` (hit picking and enter/leave dispatch) and `mouse_moved` (`onMouseMove`) even while a
+  blocking responder (`input.js_block`, such as a resize handle's touch claim) owned the gesture. `input.rs` now skips
+  both on `LeftMouseDragged` while `js_block` is set and sets `hover_frozen`; `hovered` (and its resize cursor) stays on
+  the handle, and `LeftMouseUp` picks hover once at the release point.
+- During a live resize `flush_text` already held texts laid out before the drag (no new `Text`), but `set_frame` still
+  sent their resized `Frame`s, resizing native text layers without a matching `Text`. `Core::hold_text_in_resize`
+  (`layout.rs`) is now shared by `flush_text` and `set_frame` (`frames.rs`): a held text keeps its `Frame` size while
+  its position follows its panel (an unchanged origin and size send no `Frame` at all). Text whose content changes is
+  not held and gets its new `Text` and size in the same commit; held texts are typeset once on release.
+
+`nsh test --trace` (debug, medians of 7 interleaved pairs on the machine above; "mid-drag" batches are those of a
+`drag(...)` step between its press batch and its release batch, so release text layout is excluded; mount items and
+`perf commit` times come from stderr lines with `mount items > 0` paired with non-empty stdout `──` blocks):
+
+- `./target/debug/nsh test examples/gallery/tests/resizable.test.tsx --filter "dragging a handle" --trace`
+- `./target/debug/nsh test examples/gallery/tests/dock.test.tsx --filter "dragging the handles" --trace`
+
+| Mid-drag case | Metric | Before | After |
+|---|---|---:|---:|
+| `resizable` handle drags (8 batches) | mount items, sum | 146 | 117 |
+| | `Frame` items, sum | 128 | 88 |
+| | `Text` items, sum | 0 | 0 |
+| `dock` handle drags (11 batches) | mount items, sum | 430 | 394 |
+| | `Frame` items, sum | 416 | 376 |
+| | `Text` items, sum | 0 | 0 |
+
+Release `Text` counts are unchanged (11 and 17 per run, as before). Core commit `perf commit` time at p50 is unchanged
+within run noise (220.5 → 224.5 µs for `resizable`, 379 → 385 µs for `dock`); the drop is in items the main thread has
+to apply.
+
+Continuous mouse drags measured on a native probe (release, same probe source compiled before and after; the before
+binary built with all changes stashed). Workload: a 1200 × 800 window holding two 320 pt tall `h_resizable` groups,
+each with a fixed left panel (`size` 240, range 160..460), an unsized middle panel (`min_size` 120, `fixed` off) and a
+fixed right panel (`size` 300, range 180..480); the left panel holds 6 long wrapping paragraphs either directly in a
+`View` (`plain-text-x`) or inside a `Scroll` (`scroll-text-x`). The probe presses the left handle at its center
+(`convertPoint:toView:` of the panel view's right edge + 0.5), checks a −10 pt grab move, then moves the mouse on a
+sine wave of ±55 pt around that start (`offset = −55·sin(4πt)`, two periods over 180 moves at 16.67 ms per move, well
+inside min/max), pumping the application run loop between moves and reading `PerfMonitor::snapshot()` before
+`LeftMouseUp`. Pointer lag is `|displayed right edge + 0.5 − pointer x|` in window points, read after pumping each
+move. Medians of 5 interleaved runs (all 10 runs grabbed the handle and followed all 180 moves):
+
+| Probe scene | Metric | Before | After |
+|---|---|---:|---:|
+| `plain-text-x` | main-thread `frame` cost mean / p50 / p95 / max (ms) | 0.342 / 0.328 / 0.520 / 1.390 | 0.241 / 0.273 / 0.397 / 0.623 |
+| | `sendEvent` time p50 / p95 (µs) | 52.7 / 87.3 | 39.1 / 64.7 |
+| | pointer lag p50 / p95 (pt) | 0.30 / 0.43 | 0.30 / 0.43 |
+| `scroll-text-x` | main-thread `frame` cost mean / p50 / p95 / max (ms) | 0.293 / 0.284 / 0.471 / 0.726 | 0.269 / 0.248 / 0.406 / 0.658 |
+| | `sendEvent` time p50 / p95 (µs) | 49.9 / 75.9 | 40.6 / 71.6 |
+| | pointer lag p50 / p95 (pt) | 0.30 / 0.43 | 0.30 / 0.43 |
+
+On this 60 Hz machine both builds deliver frames on every display link period (`frame_interval` and `tick_interval`
+p50 16.68 ms, p95 16.68–16.681 ms in every run), so this light harness shows lower main-thread work per frame rather
+than a frame-rate change; the held-text `Frame` saving is larger on text that would otherwise emit a changed `Frame`
+origin and width each move.
+
+`python3 examples/bench/jank/jank.py --nsh <checkout>/target/debug/nsh` (debug host, default `--runs 3`; absolute path
+needed because `jank.py` runs `nsh` with `examples/bench/jank` as cwd). Both before and after print `OK: within budget`:
+
+| Metric | Before | After |
+|---|---:|---:|
+| startup median (ms) | 389 | 370 |
+| animation `frame` p95 (ms) | 1.01 | 1.12 |
+| animation `gap` p50 / p95 (ms) | 16.68 / 16.69 | 16.68 / 16.69 |
+| scroll `frame` p95 (ms) | 4.09 | 4.46 |
+| scroll `gap` p50 / p95 (ms) | 16.68 / 16.69 | 16.68 / 16.69 |
+| `over` (animation / scroll, %) | 0 / 0 | 0 / 0 |
+
+Reuse plain views in render props and `DataTable` custom cells (`nsh-js` `{animated,components,dom,host,reactive,touch}.rs`,
+2026-12-31, Mac mini arm64, a real window, release build, against `1800740c2`). A cell that returns a string writes into the
+text node it has (`dom::update_lone_text`). Slots of up to 64 plain views (`MAX_SLOT_NODES`) are tracked from their second
+render and reused from the third (`dom::RecyclePool`); all others stay on the untracked path. A table of 400 rows and 8
+columns, millions of instructions, main thread + engine thread, 5 processes of each build (`main` against itself differs by
+0.7% at most in these steps, 1.4% for the main thread of the slow scrolls):
+
+| Cell | Step | Before | After |
+|---|---|---:|---:|
+| a string | update | 0.0 + 13.3 | 0.0 + 11.6 |
+| a string | scroll | 25.1 + 78.5 | 25.0 + 73.6 |
+| `<Text>` | update | 52.3 + 30.7 | 52.1 + 29.1 |
+| `<Text>` | scroll | 234.0 + 125.9 | 134.6 + 100.0 |
+| `<Text>` | slow scroll, 10 points a step | 167.9 + 242.6 | 120.8 + 226.1 |
+| a view, a dot and a text | scroll | 411.0 + 173.8 | 170.9 + 135.3 |
+| a view, a dot and a text | slow scroll, 10 points a step | 249.8 + 266.6 | 136.6 + 243.2 |
+| a view, a dot and a text | close after the scrolls | 65.1 + 17.2 | 66.5 + 16.9 |
+| `onPress` (not reused) | scroll | 633.8 + 146.7 | 634.1 + 141.8 |
+| about 1,000 views (not reused) | open | 583.0 + 290.2 | 581.6 + 290.1 |
+
+Closing such a table takes about 1.4 M more on the main thread, once, if it was scrolled away and back (0.5% or less after
+the data changed).
+
+DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
+`eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
+table with one `renderCell` column took 29.864 ms before and 5.734 ms after indexing the columns once.
+Medians of the load commit in seven alternating pairs of headless debug `nsh test --trace` runs. Both
+emitted 155 ops, 380 mount items and 111 nodes.
+
+Grid lines hashed by their number (`nsh-core` `style.rs`, 2026-12-29, Apple M3, release without LTO, against
+`eae78e111`): Rust styles that differ only in a grid line, as the cells of a `TextView` table do, all hashed alike, so
+each lookup of a cell's lowered style compared it with those of the rows before. "Rust styles hashed by their values"
+below left these out; lines and spans now hash their number and name. Opening a six-column Markdown table
+(`nsh test --trace`, the commit that mounts it, medians of nine alternating runs; and the instructions of the whole
+headless process per opening and closing):
+
+| Rows | Commit before | After | Instructions before | After | Mount items |
+|---:|---:|---:|---:|---:|---:|
+| 250 | 45.9 ms | 23.6 ms | 599 M | 261 M | 12,822 |
+| 1,000 | 297 ms | 97.8 ms | 6,108 M | 1,657 M | 51,072 |
+
+As many Markdown paragraphs or TSX buttons take the same instructions as before (within 1%).
+
+RichEditor search offsets (`nsh-base` `rich_editor/extensions/search.rs`, 2026-12-30, Windows, dev profile,
+against `82edd0fc5`). Finding `a` in one paragraph of `"中 " + "a ".repeat(n)` counts UTF-16 units from the
+previous match instead of from the start of the paragraph. The timings cover `editor.run(query)` with the editor
+and `query = setSearchState({ search: "a" })` prepared in advance. Medians of four alternating pairs of
+`nsh test --trace` runs, five calls per size after one warm-up in each run.
+
+| Matches | Before | After |
+|---:|---:|---:|
+| 500 | 3.24 ms | 0.51 ms |
+| 1,000 | 11.61 ms | 1.06 ms |
+| 2,000 | 44.15 ms | 2.27 ms |
+
+With the same 2,000 matches in ASCII alone, 7.58 ms to 2.19 ms. The benchmark app mounted 95 items (90 ops,
+23 nodes) on both builds.
+
+DataTable plain text copies (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against `eb705aec5`).
+Writing each number directly into the output buffer took the median commit for `copy()` on a selected
+column of 100,000 integers (0 through 99,999) from 19.28 ms to 14.87 ms. Both sent one clipboard command
+(one op, one mount item, 65 nodes). Seven alternating pairs of headless debug `nsh test --trace` runs.
+
+macOS ASCII text shaping/glyph-stamp rasterization, parallel multi-script pre-measurement, paint-only reactive style
+patching, leaf-layer frame caching, `CADisplayLink` frame-pacing grace, IOSurface pool & layout-cache memory bounds,
+and pure-Rust binary trimming (`nsh-core`
+`{element/style,core/components,core/layout,core/mod,core/helpers,core/text,text,text/ui_scale}.rs`,
+`nsh-platform-macos` `{text,text/ascii,text/raster,view,mount,surface,access,app,chrome}.rs`, 2026-12-29, Apple Silicon
+macOS, release with `lto = "thin"`, `strip = true`, against `dd1d1cf3e`):
+
+- **macOS calibrated ASCII fast path, zero-CoreGraphics glyph-stamp blitter & parallel CoreText shaping (`text/ascii.rs`,
+  `text.rs`, `text/raster.rs`)**: per-`CTFont` `AsciiFontPlan` lazily calibrates exact CoreText character advances, pair
+  kerning/tracking deltas (rejecting ligatures such as `fi`/`fl` to fall back to CoreText), natural baseline, and line
+  step. Eligible single-line printable ASCII labels and simple-word `[A-Za-z0-9 ]` natural-line-height paragraphs skip
+  `CFMutableAttributedString`, `CTTypesetter`, `CTFramesetter`, and `CTFrame` (materializing `CorePrepared` lazily via
+  `OnceLock` only on wrapping, truncation, hit-testing, selection, or main-thread draw). Off-thread rasterization stamps
+  tight-cropped CoreGraphics-rendered BGRA glyph bitmaps (`AsciiStampAtlas` with 4 quarter-pixel horizontal phases,
+  thread-local cache, and inline 64/32-bit copy for short disjoint glyph scanlines) directly into locked IOSurfaces
+  without `CGBitmapContext` or `CTLineDraw`, clearing each atlas's used band in one contiguous `write_bytes`, splitting
+  large ASCII batches at `384` items/thread, and parallelizing heavy non-ASCII paragraphs by pixel area across up to 8
+  warm GCD threads. `CoreTextEngine::prepare_batch_for_widths` (called from `remeasure_changed_texts` and `flush_text`)
+  dispatches non-ASCII/long paragraphs across up to 8 GCD threads via `DispatchQueue::apply_f` and pre-computes
+  `CTFrame` line breaking for known widths in parallel, which `CoreTextEngine::measure()` hits in O(1).
+- **Core paint-only reactive style patch & packed text hashing (`nsh-core`)**: `StyleRefinement::paint_only_patch`
+  patches `ViewStyle` in place via `Sparse::make_mut` when bound styles change only unconditional `background_color`,
+  `opacity`, or `transform`, skipping `style.lower()`, `ClassList` allocation, rule resolution, and Taffy style diffing.
+  `AttributedText::layout_hash_for` packs scalar fields into `u64` words before hashing with `DefaultHasher`, and
+  `text_layout_hash` skips the redundant second hash when `indent` is `None`.
+- **macOS view, mount, display-link pacing, accessibility, memory, startup & binary size**: `MountItem::ViewStyle`
+  fast-paths transform/opacity-only and leaf background-only updates; `text::set` mutates non-selectable `DrawnText` in
+  place without heap churn or redundant `view.restyle()`; `MountItem::Text` gates `transition::text_changed` on
+  `live`/`transition`; `NshView::{redraw,content_layer,moved}` skip non-applicable canvas/decor/container work on leaf
+  texts; `NshView::sharpen()` early-outs when quantized `raster_zoom` is unchanged and children are unscaled leaves;
+  `NshView::place()` skips `-[NSView setFrame:]` and non-leaf work for leaf layers (reading cached `view_frame()`
+  everywhere including `access::frame`); `Surface` keeps `CADisplayLink` unpaused for 2 display-link ticks
+  (`js_frame_grace`) after dispatching `js_frame` to prevent per-frame pause/unpause ProMotion cadence drops;
+  `access::text_changed` avoids allocating `AccessState`/`Spec` while no AX client has queried and no live regions
+  exist; `State::off_screen` returns early when `clips` is empty; `Atlas::pack` uses `Pool::take_fit` (up to `1.25×`
+  height reuse) with `POOL_BYTES = 24 MiB` (fitting triple-buffered Retina atlases without kernel surface thrashing) and
+  `MeasureCache::LAYOUT_BYTES = 80_000` capping retained multi-script native layout memory; `run_app` defers
+  `register_services` and `show_standard_menu` to a post-launch run-loop turn; and `ui_sets()` returns `Vec::new()`
+  when `#[cfg(not(feature = "js"))]` so unused `nsh-base` components dead-strip from pure-Rust apps.
+
+Back-to-back runs of saved `before` (`dd1d1cf3e`) and `after` pure-Rust macOS release binaries across five benchmark
+scenes (`proc_pid_rusage` `RUSAGE_INFO_V4`, medians of 3 runs per animation scene and 5 runs for `counter`):
+
+| Scene / Metric | Before | After | Delta / Speedup |
+|---|---:|---:|---:|
+| `grid` (600 live cells): CPU / frame | 15.899 ms | **5.770 ms** | **2.76× faster (−63.7%)** |
+| `grid`: instructions / frame | 157.247 M | **70.474 M** | **2.23× fewer (−55.2%)** |
+| `grid`: FPS / p50 / p99 | 88.2 fps / 10.22 / 15.59 ms | **120.0 fps / 8.33 / 8.36 ms** | **Locked 120.0 Hz (+36.1% FPS)** |
+| `grid`: peak memory | 86.16 MB | **61.89 MB** (57.25 MB active) | **−28.2% (−24.3 MB)** |
+| `document` (40 resized paragraphs): CPU / frame | 4.965 ms | **2.934 ms** | **1.69× faster (−40.9%)** |
+| `document`: instructions / frame | 14.560 M | **6.628 M** | **2.20× fewer (−54.5%)** |
+| `document`: FPS / p99 | 120.0 fps / 8.77 ms | **120.0 fps / 8.77 ms** | **Locked 120.0 Hz** |
+| `document`: footprint / peak | 79.27 / 88.97 MB | **40.86 / 63.02 MB** | **−48.5% active / −29.2% peak** |
+| `motion` (150 animated cards): CPU / frame | 4.540 ms | **3.071 ms** | **1.48× faster (−32.4%)** |
+| `motion`: instructions / frame | 11.281 M | **7.109 M** | **1.59× fewer (−37.0%)** |
+| `motion`: FPS / p50 | 120.0 fps / 8.33 ms | **119.2–120.0 fps / 8.33 ms** | **120 Hz** |
+| `motion`: footprint / peak | 28.38 / 28.47 MB | **26.88 / 26.97 MB** | **−5.3% (−1.5 MB)** |
+| `text_zoom` (12 multilingual+emoji paragraphs): FPS / p99 | 99.4 fps / 25.00 ms | **110.4–115.4 fps / 16.68 ms** | **+11–16 fps, p99 −8.3 ms** |
+| `text_zoom`: footprint / peak | 203.31 / 211.94 MB | **120.49 / 172.80 MB** | **−40.7% active (−82.8 MB) / −18.5% peak** |
+| `counter`: startup / idle footprint | 197.6–222.5 ms / 18.89 MB | **199.3–206.4 ms / 18.55 MB** | **−0.34 MB** |
+| Pure-Rust stripped binary (`lto = "thin"`) | 13.97 MB | **12.69 MB** | **−1.28 MB (−9.2%)** |
+
+`./target/debug/nsh test examples/counter/App.tsx --trace`: 50 ops, 951 µs commit, 50 mount items, 15 nodes (eval
+2535 µs, first frame 4130 µs). `python3 examples/bench/jank/jank.py --runs 3`: `OK: within budget` (startup median
+348 ms; animation `frame_p95 = 0.58 ms`, `gap_p95 = 8.33 ms`, `over_pct = 0`; scroll `frame_p95 = 1.69 ms`,
+`gap_p95 = 8.34 ms`, `over_pct = 0`).
+
+RichEditor word steps (`nsh-base` `rich_editor/view/controller.rs`, 2026-12-30, Apple M5, against
+`9d81f1660`). Looking up the next word edge halfway through a 13,000 UTF-16 unit paragraph of mixed text,
+including resolving the position and building the paragraph text, took 143.07 µs before and 53.83 µs after
+stopping at the requested edge (release without LTO, median of 15 alternating pairs). In headless debug
+`nsh test --trace`, 40 alternating Option+Right and Option+Left steps halfway through a 21,000-unit
+paragraph took 138.03 ms before and 102.82 ms after (median of nine alternating pairs, from the first key event
+line to the 41st on the trace reader). The commit after dispatch took 151 µs before and 168 µs after
+(median of 369 keys per build, zero ops, six mount items and 23 nodes each).
+
+RichEditor logical caret steps (`nsh-base` `rich_editor/view/controller.rs`, 2026-12-29, Apple M5, against
+`eb705aec5`). Near the end of 65,520 bytes of repeated `demo 中 👩‍💻 `, a single boundary lookup took
+34.97 µs before and 20.31 µs after keeping the converted UTF-16 position (release, median of 21 paired
+runs of 100 alternating left and right lookups). The headless debug `nsh test --trace` commit following
+a key took 290 µs before and 307 µs after (77 arrows per build at the end of 2,048 repetitions, zero ops,
+six mount items and 23 nodes each). The commit timer excludes the preceding key dispatch.
+
 RichEditor tables with a vertical merge (`nsh-base` `rich_editor/tables/map.rs`, 2026-12-26, Linux x86-64,
 Intel Xeon Platinum 8573C, release, against `9253387c7`). In `bench_table_map_rowspans` one cell spans the first
 two rows. The width pass now visits each cell once. Times are per `TableMap::compute`, ten maps per run, medians
@@ -414,6 +698,28 @@ min–max across rounds):
 commit 618 µs, first frame 4,685 µs). `rows_content_height_never_measures_widths` and
 `edited_keeps_widest_cached_unless_widest_row_shrinks_or_turns_eager` pin the zero-measure and exact incremental
 invariants.
+
+Editor subword moves (`nsh-base` `editor/movement.rs`, 2026-12-30, Apple M5, against `7a1b0b2ff`). Starting
+at column zero, run six pairs of `moveSubwordRight` and `moveSubwordLeft`, one more right and a selection
+read in one press. The move scans the rope to the next part without copying the identifier or collecting all
+its boundaries. Median commit times from nine alternating pairs of headless debug `nsh test --trace` runs.
+Each commit kept 14 ops, 28 nodes and the same mount item count. The caret ended at column 3 for `fooBar`
+and 3,072 for the lowercase control.
+
+| Editor text | Before | After | Mount items |
+| --- | ---: | ---: | ---: |
+| `fooBar` | 5.356 ms | 5.045 ms | 6 |
+| `fooBar` × 64 | 235.668 ms | 18.017 ms | 6 |
+| `fooBar` × 512 | 205.541 ms | 4.501 ms | 6 |
+| `foobar` × 512 | 254.009 ms | 148.723 ms | 19 |
+
+Editor fold all after folding level 1 (`nsh-base` `editor/state.rs`, 2026-12-30, Apple M5, against
+`9d81f1660`). On 5,000 copies of the state tests' seven-line fixture (10,000 fold regions), installing all
+folds including the display rebuild took 27.63 ms before and 0.23 ms after checking the ordered candidates
+once (release without LTO, median of 15 alternating pairs). The first fold all on 5,000 regions took 357 µs
+before and 336 µs after. In headless debug `nsh test --trace` on 1,000 copies after `foldLevel(1)`, the
+`foldAll` commit took 11.34 ms before and 6.13 ms after (median of nine alternating pairs, one op, zero mount
+items and 763 nodes each). The outer folds already hid the nested ones.
 
 Editor local indentation folding (`nsh-base` `editor/{fold,state,view}.rs`, 2026-12-10, Linux x86_64, AMD Ryzen 9 7950X,
 release, against `79cdf201c`):
@@ -1861,6 +2167,13 @@ size, release CLI, headless): the commit taking 50 006 diagnostics and 50 002 de
 resolving them (before: 145 ms, 53 and 52 ms, four rope lookups per position; the gutter's severities and the
 diagnostics at a point scanned every mark).
 
+DiffView line pairing (`nsh-base` `diff/model.rs`, 2026-12-30, Apple M5, against `9d81f1660`).
+Pairing a 64 by 64 block from `bench_diff_line_pairing` took 364 µs before and 171 µs after sharing
+token IDs within a block and scanning ASCII by byte (release without LTO, median of 15 alternating pairs).
+The 8 by 8 case took 18.50 µs before and 8.38 µs after. In headless debug `nsh test --trace`, changing
+eight 64-line blocks separated by unchanged lines took 105.24 ms before and 95.22 ms after for the update
+commit (median of nine alternating pairs, one op, 6,926 mount items and 2,256 nodes each).
+
 DiffView hunk updates (2026-12-11, macOS arm64, debug, against `39f2c560d`). In
 `nsh test examples/gallery/App.tsx --trace`, set the viewport to 1000 × 720, open DiffView in Split, wait for syntax
 colors, then press `label:Revert change 1`. The press commits 242 → 213 mount items (40 → 11 text items), with
@@ -1895,8 +2208,8 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
 
 - counter, headless (debug): first frame ~0.5–0.65ms (58 ops / 49 mount items), one tap ~0.15ms (12 ops / 8 items).
 - counter, Catalyst (release): first frame ~1.05–1.15ms (of which ~0.7ms is cold CoreText layout of 10 texts), one tap ~0.12ms.
-- Hot reload: ~120ms from saving a file to the device running the new version (file event latency and ~60ms of development
-  bundling included); applying a hot update takes 0.2–0.5ms on the engine thread.
+- Hot reload: ~300ms from saving a file to the device running the new version (file event latency, 200ms for the save's
+  other files (`nsh-cli` `debounce.rs`) and ~60ms of development bundling included); applying a hot update takes 0.2–0.5ms on the engine thread.
 - gallery Photos list (`examples/gallery/Bench.tsx`, debug, headless): first frame 653 ops / 224 nodes, ~2.7ms (list bind
   rounds included).
 - Paced list binds (`Bench.tsx` scrolled 3000 pt, release, headless, three runs): the first commit binds the viewport,
@@ -2010,6 +2323,13 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   `Mounter.apply`, medians of 600 batches, four rounds each, alternated; `NshView.toUi`): the first 600 batches
   waited 9.7–12.1 → 0.10–0.19 ms. Later the device's buffer queue backs up (RenderThread's `dequeueBuffer` ~15 ms,
   the UI thread waiting for it in `postAndWait`, in both builds) and batches waited 19.5–20.8 → 12.4–14.2 ms.
+- Android, images that load while a page mounts (packaged release, arm64; a page of 60 packaged icons, SVG and WebP,
+  opened cold; a local probe timing each image from `Images.request` to `finish`; both ways in one build, alternated;
+  `Images.toUi`). An image goes back to the UI thread twice, with its bytes and with its bitmap. Emulator, Android 16,
+  60 Hz, 240 images each: the median waits 14.3 → 0.8 and 10.4 → 0.1 ms, request to shown 37.2 → 6.3 ms (90th
+  percentile 48.8 → 23.5). vivo V2505A, Android 17, 240 and 300 images: 2.3 → 0.9 and 4.4 → 0.0 ms, 16.5 → 11.8 ms (38.5 →
+  32.0); what remains is mostly the queue for the four decode threads. Decoding on from the read, without the first
+  way back, gained nothing more.
 - Android, plain texts at an opacity (vivo V2505A, Android 17, packaged release, arm64; a scroll view of 300 rows,
   each with two texts at `opacity` 0.55 and 0.4, flung up and down for 6 s under `atrace`, three rounds each,
   alternated; `TextBox.hasOverlappingRendering`): HWUI's `alpha caused saveLayer` 62–63k → 0 (~97 a frame), render
@@ -3274,6 +3594,68 @@ drawn every frame and 40 rows updated each second) resumes at the same CPU after
 bytes are the GPU driver's writable image sections (`nvwgf2umx.dll`, `nvgpucomp64.dll`), which any Direct3D device
 brings; the app's own private regions are about 22 MB committed. The TSX build of the same app (`nsh package
 examples/tasks --target windows`) reads 15.8 MB private working set shown, QuickJS included.
+
+## A window's color scheme (desktops)
+
+A window's own color scheme (`colorScheme`) costs nothing until a window has one: the core resolves classes in the
+app's environment after one check, inlined where each resolution makes it (`Core::class_env_for`; taking a view out of
+the tree, inserting it and dispatching an event check the same map, also inlined), Rust's `dark()` reads the
+environment's memo of it as `main` does (the environment is written once a change, as in `main`), and JS's
+`colorScheme()` and `accentColor()` are callable objects of their own class that read the app's accessor as calling it
+did (a class call, no native function's frame; one flag more). From the first window with one, `dark()` reads one memo
+of the caller's window, class resolution walks up to the nearest window, and the JS accessors look up the caller's
+window (its handle by identity). Reading a window's scheme and the app's dark in turn in one computation made two
+edges per read (the graph merges only repeated reads of the same source in a row): 100,000 theme reads took 84% longer
+and 3 MiB more, which is why `dark()` reads one source in each case. A native function in place of the accessor made
+`colorScheme()` and `accentColor()` 10% slower without any window scheme, which is why they are objects of a callable
+class.
+
+`cargo test --release -p nsh-engine --test engine window_scheme_bench::one -- --ignored --exact --nocapture` (and
+`::second`, `::own`) runs a desktop app (macOS environment, the core and the app's JS on one thread, nothing drawn)
+with 1,000 rows styled by classes with `dark:` variants and a Rust component reading `color(theme().background)`:
+in the app's one window, in a second window that follows the app, or in a second window with a scheme of its own.
+It times creating the rows, switching the app's scheme with them shown, 100,000 theme reads in the component, and
+100,000 reads each of TSX's `colorScheme()`, `accentColor()` and `token("background")` in a text of the window's
+content; and gives the process's peak memory before the TSX reads. Apple M4, macOS 27.2: 20 rounds, each running
+`main` twice (A and B, the same build: how far `main` differs from itself) and this change, each case in a process
+of its own, who goes first rotating; each run reports the median of 20 turns, the table the median of the rounds
+(their range in brackets), `main` A / `main` B / this change:
+
+| Case | 1,000 rows (core) | Switch the app's scheme | 100,000 theme reads | Peak memory |
+| --- | --- | --- | --- | --- |
+| One window | 3.846 / 3.866 / 3.844 ms (3.230 / 3.241 / 3.225) | 521.8 / 525.3 / 525.7 µs (515–570) | 2.378 / 2.393 / 2.370 ms | 40.2 / 40.2 / 40.1 MiB (39.8–42.9) |
+| A second window | 3.847 / 3.845 / 3.842 ms (3.235 / 3.235 / 3.231) | 526.2 / 527.0 / 527.6 µs (517–556) | 2.378 / 2.391 / 2.380 ms | 40.2 / 40.2 / 40.2 MiB (39.9–42.6) |
+| A second window with its own scheme | 4.100 ms (3.482) | 173.5 µs | 3.640 ms | 40.2 MiB |
+
+| Case, 100,000 reads | `colorScheme()` | `accentColor()` | `token("background")` |
+| --- | --- | --- | --- |
+| One window | 2.404 / 2.425 / 2.399 ms (2.350–2.513) | 2.840 / 2.862 / 2.821 ms (2.716–2.950) | 7.976 / 8.018 / 7.965 ms (7.715–8.856) |
+| A second window | 2.410 / 2.418 / 2.381 ms (2.342–2.570) | 2.827 / 2.871 / 2.802 ms (2.721–2.957) | 8.034 / 7.983 / 7.927 ms (7.661–8.521) |
+| A second window with its own scheme | 4.056 ms | 8.266 ms | 10.100 ms |
+
+Without the attribute this change differs from `main` A by −1.3% to +0.8%, as `main` B does by −0.6% to +1.6%. In a
+window with its own scheme, the rows' classes resolve through the walk up to the window (+7%), a switch of the app's
+scheme leaves them as they are, a theme read looks up its window and reads its memo (about 13 ns more a read), and a
+TSX read looks up its window's handle (`colorScheme()` about 17 ns more; `accentColor()` and `token()` also take the
+shade of the window's scheme, about 54 and 21 ns more).
+
+x86-64 Linux (Intel Core i9-12900K, a KVM guest; Rust 1.99.0 in Ubuntu 24.04) in the shipping release profile (fat
+LTO, one codegen unit), the cases without a window scheme: 15 rounds twice, as above, pinned to two cores, the medians
+of the 30 rounds; and the instructions of a turn under callgrind (`::one_turns`, `::second_turns`: 10 of each), with
+the range of six runs of `main`. `main` A / `main` B / this change:
+
+| Case | 1,000 rows (core) | Switch the app's scheme | Instructions: 1,000 rows | Instructions: switch |
+| --- | --- | --- | --- | --- |
+| One window | 5.777 / 5.771 / 5.771 ms (4.816 / 4.815 / 4.810) | 932.9 / 936.5 / 940.9 µs | 97.40 M (`main` 97.18–97.66 M) | 13.574 M (`main` 13.560–13.579 M) |
+| A second window | 5.778 / 5.772 / 5.777 ms (4.819 / 4.820 / 4.814) | 934.2 / 934.6 / 942.0 µs | 97.46 M (`main` 97.37–97.59 M) | 13.612 M (`main` 13.611–13.625 M) |
+
+The instructions are `main`'s, within its own spread (the reallocations of the app's JS heap vary from run to run).
+The times follow where the linker places the code: four builds of this change gave −0.4% to +0.5% on the rows and
+−0.4% to +0.9% on the switch, and `main` built with every function aligned to 64 bytes made its rows 1.1% faster.
+Callgrind's cache simulation of the switch gives the same instructions, data reads and branches, and twice the
+instruction cache misses, in functions this change does not touch (text runs, view styles). Before it was measured
+here, `dark()` read a signal of the app's dark written with the environment (a second write each switch) and the
+check for a window scheme was a call (fat LTO did not inline it): a switch took 0.5% more instructions.
 
 ## Plot data updates
 

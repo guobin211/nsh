@@ -240,10 +240,13 @@ pub(crate) struct ImageCaches {
 
 impl ImageCaches {
     /// Lets go of the decoded images, and under memory pressure of the
-    /// fetched bytes too. `NSCache` evicts on its own only as and when the
-    /// system decides; going to the background and memory warnings release
-    /// it here at once. A view showing an image holds it itself: nothing on
-    /// screen changes, and a view that asks again decodes again.
+    /// fetched bytes too. An `NSCache` does nothing by itself on a memory
+    /// warning, so it is emptied here at once. When the app goes to the
+    /// background it does empty itself, the fetched bytes included (not on
+    /// Mac Catalyst): a view that shows a prefetched image after that gets
+    /// it as one never prefetched, from the disk cache while it is fresh
+    /// there. A view showing an image holds it itself: nothing on screen
+    /// changes, and a view that asks again decodes again.
     pub(crate) fn trim(&self, trim: Trim) {
         // SAFETY: plain NSCache calls.
         unsafe {
@@ -251,6 +254,22 @@ impl ImageCaches {
             if trim == Trim::Pressure {
                 self.data.removeAllObjects();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+impl DecodedImage {
+    pub(crate) fn from_test_image(image: Retained<UIImage>, width: u32, height: u32) -> Self {
+        Self {
+            image,
+            width,
+            height,
+            natural: nsh_core::image::Natural::Pixels(width, height),
+            cost: (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4),
+            can_sharpen: false,
         }
     }
 }
@@ -304,7 +323,8 @@ pub(crate) type ImageSession = Box<dyn Fn() -> Retained<NSURLSession>>;
 pub(crate) struct ImageLoader {
     cache: Retained<NSCache<NSString, CachedImage>>,
     /// Encoded images fetched by `Image.prefetch` / `Image.getSize`, until
-    /// a view decodes them (purged under memory pressure).
+    /// a view decodes them (purged under memory pressure, and by `NSCache`
+    /// in the background).
     data: Retained<NSCache<NSString, NSData>>,
     inflight: FxHashMap<String, Inflight>,
     downloads: FxHashMap<String, Download>,
@@ -357,7 +377,7 @@ impl ImageLoader {
             access,
             files,
             disk,
-            session: Box::new(NSURLSession::sharedSession),
+            session: Box::new(nsh_platform_apple::http_store::shared_session),
         }
     }
 
@@ -1361,6 +1381,15 @@ pub(crate) fn fills(mode: ResizeMode) -> bool {
     matches!(mode, ResizeMode::Cover | ResizeMode::Stretch)
 }
 
+/// Whether `source` is a pixel buffer (`ImageSrc::rgba`): each is an image of
+/// its own, never in memory when it is set, and often a frame of a live
+/// picture.
+pub(crate) fn is_pixels(source: Option<&ImageSource>) -> bool {
+    source
+        .and_then(|s| s.data.as_ref())
+        .is_some_and(|d| d.rgba().is_some())
+}
+
 /// Whether zooming in on `source` decodes it again for its zoomed size: its
 /// bytes are in memory, in the app or on the device. One from the network
 /// keeps its pixels, a pinch being no reason to download it again.
@@ -1615,7 +1644,7 @@ fn animated(frames: Vec<(Retained<UIImage>, u32)>) -> Option<Retained<UIImage>> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="#000"/></svg>"##;
@@ -2153,6 +2182,17 @@ mod tests {
                 _ => None,
             })
             .expect("image mount item")
+    }
+
+    /// A pixel buffer of one pixel, and its image.
+    pub(crate) fn pixel_buffer(red: u8) -> (ImageSource, DecodedImage) {
+        let source = mount_image_source(nsh_core::element::ImageSrc::rgba(
+            1,
+            1,
+            vec![red, 0, 0, 255],
+        ));
+        let decoded = decode_pixels(source.data.as_ref().unwrap(), decoding(1, 1.0)).unwrap();
+        (source, decoded)
     }
 
     #[test]

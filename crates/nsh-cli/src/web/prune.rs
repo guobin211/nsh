@@ -411,6 +411,9 @@ struct Module<'a> {
     memory_imported: bool,
     func_types: Vec<u32>,
     table: Option<Table>,
+    /// Slots past the linker's, for functions called through the table
+    /// that had none ([`split::split`]).
+    added_slots: Vec<u32>,
     memory: Option<Memory>,
     /// Each global's initial value, when it is an `i32.const`.
     globals: Vec<Option<i32>>,
@@ -429,6 +432,10 @@ struct Module<'a> {
     func_names: Vec<(u32, &'a str)>,
     code_relocs: Vec<RelocationEntry>,
     data_relocs: Vec<DataReloc>,
+    /// The functions each defined function's body names directly, read once
+    /// from its operators: wasm-ld does not always relocate a call, so the
+    /// relocations alone do not say what a body reaches.
+    body_calls: std::cell::OnceCell<Vec<Vec<u32>>>,
 }
 
 /// What [`Module::mark`] found reachable.
@@ -439,6 +446,8 @@ struct Live {
     /// The data kept: ranges of addresses with their segment, and whether
     /// a symbol starts there (the bytes no symbol covers need no alignment).
     data: Vec<(usize, u32, u32, bool)>,
+    /// The functions it stopped at ([`Module::mark_until`]), some twice.
+    met: Vec<u32>,
 }
 
 impl<'a> Module<'a> {
@@ -772,6 +781,47 @@ impl<'a> Module<'a> {
         }
     }
 
+    /// The function indices a defined function's body names directly
+    /// (`call`, `return_call` and `ref.func`), with the range of each index
+    /// in the body (its size byte left out).
+    fn body_func_refs(&self, defined: usize) -> anyhow::Result<Vec<(Range<usize>, u32)>> {
+        let range = self.bodies[defined].clone();
+        let reader = wasmparser::BinaryReader::new(&self.wasm[range.clone()], 0);
+        let mut ops = wasmparser::FunctionBody::new(reader).get_operators_reader()?;
+        let mut refs = Vec::new();
+        while !ops.eof() {
+            let start = ops.original_position() as usize;
+            let func = match ops.read()? {
+                Operator::Call { function_index }
+                | Operator::ReturnCall { function_index }
+                | Operator::RefFunc { function_index } => function_index,
+                _ => continue,
+            };
+            // These operators' only immediate is the function index, right
+            // after the opcode.
+            refs.push((start + 1..ops.original_position() as usize, func));
+        }
+        Ok(refs)
+    }
+
+    /// The functions each defined function's body names directly, in the
+    /// order the bodies appear.
+    fn body_calls(&self) -> anyhow::Result<&[Vec<u32>]> {
+        if let Some(calls) = self.body_calls.get() {
+            return Ok(calls);
+        }
+        let mut all = Vec::with_capacity(self.bodies.len());
+        for defined in 0..self.bodies.len() {
+            all.push(
+                self.body_func_refs(defined)?
+                    .into_iter()
+                    .map(|(_, func)| func)
+                    .collect(),
+            );
+        }
+        Ok(self.body_calls.get_or_init(|| all))
+    }
+
     /// The relocations in each defined function's body.
     fn body_relocs(&self) -> anyhow::Result<Vec<Range<usize>>> {
         let offsets = |body: &Range<usize>| {
@@ -799,14 +849,26 @@ impl<'a> Module<'a> {
     /// bytes no symbol covers.
     fn mark_from(
         &self,
+        funcs: Vec<u32>,
+        ranges: Vec<(usize, u32, u32, bool)>,
+    ) -> anyhow::Result<Live> {
+        self.mark_until(funcs, ranges, &[])
+    }
+
+    /// As [`Self::mark_from`], without going into the functions `stop`
+    /// marks: [`Live::met`] has those it meets.
+    fn mark_until(
+        &self,
         mut funcs: Vec<u32>,
         mut ranges: Vec<(usize, u32, u32, bool)>,
+        stop: &[bool],
     ) -> anyhow::Result<Live> {
         let body_relocs = self.body_relocs()?;
         let mut live = Live {
             funcs: vec![false; self.func_count()],
             taken: vec![false; self.func_count()],
             data: Vec::new(),
+            met: Vec::new(),
         };
         let mut live_symbols = vec![false; self.symbols.len()];
         funcs.extend(self.start);
@@ -826,7 +888,12 @@ impl<'a> Module<'a> {
         loop {
             let entries: &[RelocationEntry];
             let data_entries: &[DataReloc];
+            let mut calls: &[u32] = &[];
             if let Some(func) = funcs.pop() {
+                if stop.get(func as usize) == Some(&true) {
+                    live.met.push(func);
+                    continue;
+                }
                 if std::mem::replace(&mut live.funcs[func as usize], true) {
                     continue;
                 }
@@ -835,6 +902,7 @@ impl<'a> Module<'a> {
                 };
                 entries = &self.code_relocs[body_relocs[defined as usize].clone()];
                 data_entries = &[];
+                calls = &self.body_calls()?[defined as usize];
             } else if let Some(range @ (_, start, end, _)) = ranges.pop() {
                 live.data.push(range);
                 let lo = self.data_relocs.partition_point(|r| r.address < start);
@@ -844,6 +912,7 @@ impl<'a> Module<'a> {
             } else {
                 break;
             }
+            funcs.extend_from_slice(calls);
             let all = entries
                 .iter()
                 .chain(data_entries.iter().map(|reloc| &reloc.entry));
@@ -911,6 +980,7 @@ impl<'a> Module<'a> {
                 let Some(defined) = func.checked_sub(self.imported_funcs) else {
                     continue;
                 };
+                funcs.extend_from_slice(&self.body_calls()?[defined as usize]);
                 self.code_relocs[body_relocs[defined as usize].clone()].to_vec()
             } else if let Some((start, end)) = ranges.pop() {
                 let lo = self.data_relocs.partition_point(|r| r.address < start);
@@ -1290,7 +1360,8 @@ pub(super) mod tests {
         section(&mut wasm, 0, &linking);
         let mut reloc = Vec::new();
         name(&mut reloc, "reloc.CODE");
-        reloc.extend_from_slice(&[5, relocs.len() as u8]);
+        reloc.push(5);
+        put_uleb(&mut reloc, relocs.len() as u64);
         for (at, symbol) in relocs {
             reloc.push(0);
             put_uleb(&mut reloc, at as u64);
@@ -1311,7 +1382,7 @@ pub(super) mod tests {
         // `a` calls the function that was 2, now 1, and loads `d0` where it
         // was: nothing moves.
         assert_eq!(read_uleb5(&main.bodies[0][2..]), 1);
-        assert_eq!(read_sleb5(&main.bodies[0][9..]), 1040);
+        assert_eq!(read_sleb5(&main.bodies[0][5..]), 1040);
         // Function 2 keeps slot 2; slot 1 is `b`'s, filled by its module.
         assert_eq!(read_sleb5(&main.bodies[1][2..]), 2);
         assert_eq!(main.elements, [(2, vec![1])]);
@@ -1332,6 +1403,78 @@ pub(super) mod tests {
         assert_eq!(side.elements, [(1, vec![0])]);
         assert_eq!(side.data, [(1024, vec![0xaa; 16])]);
         assert_eq!(read_sleb5(&side.bodies[0][9..]), 1024);
+    }
+
+    #[test]
+    fn what_draws_with_webgl_2_is_apart_from_the_gpu_gate() {
+        let wgpu = "_RNvNtNtCs1aB_4wgpu7backend9wgpu_core6create";
+        // An app's own, whatever it is called.
+        let own = "_RNvNtNtCs2aB_3app7backend9wgpu_core4draw";
+        // They reach enough code to be worth a module of their own.
+        let wasm = module_calling(&[
+            ("a", true, vec![]),
+            ("nsh_feature_gpu", true, vec![2, 3, 6]),
+            (wgpu, false, [vec![3; 700], vec![4]].concat()),
+            ("shared", false, vec![]),
+            ("naga", false, vec![]),
+            ("nsh_feature_gpu_webgl", true, vec![]),
+            (own, false, vec![3; 700]),
+            ("nsh_part_x", true, vec![2]),
+        ]);
+        let gates = ["nsh_feature_gpu", "nsh_feature_gpu_webgl"];
+        let split = split::split(&wasm, &["a", "memory"], &gates, false).unwrap();
+        let [gpu, webgl] = &split.sides[..] else {
+            panic!("two side modules")
+        };
+        assert_eq!(
+            (gpu.name.as_str(), webgl.name.as_str()),
+            (gates[0], gates[1])
+        );
+        // The second loads after the first, which has what both use.
+        assert!(gpu.needs.is_empty());
+        assert_eq!(webgl.needs, [gates[0]]);
+        assert_eq!(parts(&gpu.bytes).bodies.len(), 3);
+        let webgl = parts(&webgl.bytes);
+        assert_eq!(webgl.bodies.len(), 3);
+        // The first calls the second's function through the main module,
+        // by a slot past the linker's, which the second fills.
+        let main = parts(&split.main);
+        assert_eq!(main.bodies.len(), 2);
+        assert_eq!(main.bodies[1], [0, 0x41, 1, 0x11, 0, 0, 0x0b]);
+        assert!(main.elements.is_empty());
+        assert_eq!(webgl.elements.len(), 1);
+        assert_eq!(webgl.elements[0].0, 1);
+
+        // Another part that calls wgpu itself can open a device the page does
+        // not know of: what it calls is never behind an empty slot.
+        let all = [gates[0], gates[1], "nsh_part_x"];
+        let split = split::split(&wasm, &["a", "memory"], &all, false).unwrap();
+        assert!(split.sides.iter().all(|side| side.needs.is_empty()));
+        let main = parts(&split.main);
+        assert_eq!(main.bodies.len(), 4);
+        let sides: Vec<_> = split.sides.iter().map(|s| parts(&s.bytes)).collect();
+        for module in sides.iter().chain([&main]) {
+            assert!(module.elements.is_empty());
+        }
+
+        // Without the second gate, the first has it all.
+        let split = split::split(&wasm, &["a", "memory"], &gates[..1], false).unwrap();
+        assert_eq!(split.sides.len(), 1);
+        assert_eq!(parts(&split.sides[0].bytes).bodies.len(), 5);
+    }
+
+    #[test]
+    fn a_generic_functions_copy_is_not_the_crates_that_made_it() {
+        let own = "_RNvMNtCs1aB_9wgpu_core6deviceNtB2_6Device4drop";
+        let copy = "_RINvNtCs3aB_4naga4back5writeNtCs4aB_5alloc6StringECs2aB_8wgpu_hal";
+        for (name, apart) in [
+            (own.to_string(), true),
+            (format!("{own}.llvm.123"), true),
+            (copy.to_string(), false),
+            (format!("{copy}.llvm.123"), false),
+        ] {
+            assert_eq!(split::draws_with_webgl(&name), apart, "{name}");
+        }
     }
 
     /// `wasm` split without its [`unused_gates`], as `web::app_split`
@@ -1522,6 +1665,11 @@ pub(super) mod tests {
     /// the main module's. It has the stack pointer, named, and the features
     /// wasm-bindgen reads.
     fn bindgen_module() -> Vec<u8> {
+        bindgen_module_calling("__wbindgen_placeholder__", "__wbg_now_1")
+    }
+
+    /// [`bindgen_module`] with `field` of `from` as function 0.
+    fn bindgen_module_calling(from: &str, field: &str) -> Vec<u8> {
         fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
             out.push(id);
             put_uleb(out, contents.len() as u64);
@@ -1534,8 +1682,14 @@ pub(super) mod tests {
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();
         section(&mut wasm, 1, &[1, 0x60, 0, 0]);
         let mut imports = vec![2];
-        for field in ["__wbg_now_1", "__wbindgen_describe_generic_import"] {
-            name(&mut imports, "__wbindgen_placeholder__");
+        for (from, field) in [
+            (from, field),
+            (
+                "__wbindgen_placeholder__",
+                "__wbindgen_describe_generic_import",
+            ),
+        ] {
+            name(&mut imports, from);
             name(&mut imports, field);
             imports.extend_from_slice(&[0, 0]);
         }
@@ -1733,6 +1887,20 @@ pub(super) mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("`__nsh_f5`"), "{error}");
+    }
+
+    #[test]
+    fn a_gate_that_drops_js_values_keeps_its_code() {
+        let bodies = |field| {
+            let wasm = bindgen_module_calling("__wbindgen_externref_xform__", field);
+            let split = split::split(&wasm, &["a", "memory"], &["b"], true).unwrap();
+            Validator::new().validate_all(&split.main).unwrap();
+            parts(&split.sides[0].bytes).bodies.len()
+        };
+        // wasm-bindgen 0.2.130 has each drop of a JS value read this.
+        assert_eq!(bodies("__wbindgen_externref_statics_end"), 4);
+        // `h`, which calls an intrinsic of the table, is the main module's.
+        assert_eq!(bodies("__wbindgen_externref_table_grow"), 3);
     }
 
     /// A main module as [`split::check_processed`] reads it: a table of

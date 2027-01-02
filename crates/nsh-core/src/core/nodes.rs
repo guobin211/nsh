@@ -172,6 +172,7 @@ impl<M: TextEngine> Core<M> {
                         | R::Combobox
                         | R::Adjustable
                         | R::Spinbutton
+                        | R::Splitter
                 )
             })
     }
@@ -408,6 +409,9 @@ impl<M: TextEngine> Core<M> {
         if kind == Kind::Input {
             self.measure_input(key);
         }
+        if matches!(kind, Kind::Input | Kind::WebView) {
+            self.note_tab_stop(key);
+        }
         if kind == Kind::Overlay
             && let Some(layout) = self.nodes[key as usize].layout
         {
@@ -469,9 +473,13 @@ impl<M: TextEngine> Core<M> {
         if node.kind != Kind::View || !node.children.is_empty() {
             return false;
         }
-        let was_created = node.created;
-        if was_created && !self.made_in_this_batch(id) {
-            return false;
+        // Where its `Create` is, once it has one.
+        let mut made = None;
+        if node.created {
+            made = self.made_in_this_batch(id);
+            if made.is_none() {
+                return false;
+            }
         }
         let parent = self.nodes[key as usize].parent;
         if parent != NO_KEY {
@@ -494,6 +502,9 @@ impl<M: TextEngine> Core<M> {
             let next = siblings.get(i + 1).map(|&c| self.nodes[c as usize].id);
             (self.nodes[parent as usize].id, next)
         });
+        if !in_place && let Some(made) = made {
+            self.unmake(id, made);
+        }
         if !in_place && parent != NO_KEY {
             self.unlink_inner(key, false, false, false);
         } else if parent != NO_KEY
@@ -503,14 +514,12 @@ impl<M: TextEngine> Core<M> {
         {
             self.positional_parents.remove(&parent);
         }
-        // Its `Create` and `Insert` so far go, with the other retagged
-        // views' in one pass ([`Self::drop_retagged`]).
-        if was_created {
-            let retags = self.retags.get_or_insert_default();
-            retags.made.remove(&id);
-            retags.retagged.insert(id, self.mount.len());
+        if !in_place && self.nodes[key as usize].fixed_view {
+            self.nodes[key as usize].created = false;
+            self.unfix_view(key);
         }
         self.invalidate_parent_column(key);
+        self.anchor_path_changed(key);
         // The kind's own state and layout.
         let fresh = Node::new(id, kind, &self.base_inherited);
         let node = &mut self.nodes[key as usize];
@@ -556,6 +565,9 @@ impl<M: TextEngine> Core<M> {
         // What a terminal's layout takes from its kind (a scroll view's
         // unbounded content), as if it had been made one.
         self.sync_grid_role(key);
+        if !in_place {
+            self.fix_or_unfix(key);
+        }
         if in_place {
             if let Some(parent_layout) = self.nodes[parent as usize].layout
                 && self.layout.is_boundary(layout)
@@ -584,7 +596,18 @@ impl<M: TextEngine> Core<M> {
                     self.hold_back(scope, key)
                 }
             {
+                let end = self.mount.len();
                 self.ensure_created(key);
+                if let Some(made) = made {
+                    // Where it was first put is still its place, and later
+                    // items may have put siblings below it there: it is
+                    // made of its new kind from the start.
+                    debug_assert!(
+                        matches!(self.mount[made], MountItem::Create { id: it, .. } if it == id)
+                    );
+                    self.mount[made] = self.mount.remove(end);
+                    return true;
+                }
                 let pos = self.retag_child_pos(parent, key);
                 self.note_created_child(parent, key, pos);
                 let before = self.native_before_at(parent, key, pos);
@@ -593,6 +616,8 @@ impl<M: TextEngine> Core<M> {
                     child: id,
                     before,
                 });
+            } else if let Some(made) = made {
+                self.unmake(id, made);
             }
         } else if let Some((parent, before)) = at {
             let _ = self.insert(parent, id, before);
@@ -663,51 +688,67 @@ impl<M: TextEngine> Core<M> {
         pos
     }
 
-    /// Whether made view `id`'s `Create` is still in the mount items (it was
-    /// made in this batch). Each item is looked at once a round of renders,
-    /// not once a view.
-    pub(super) fn made_in_this_batch(&mut self, id: NodeId) -> bool {
+    /// Where made view `id`'s `Create` is in the mount items, if it is still
+    /// there (it was made in this batch). Each item is looked at once a
+    /// round of renders, not once a view.
+    pub(super) fn made_in_this_batch(&mut self, id: NodeId) -> Option<usize> {
         let retags = self.retags.get_or_insert_default();
         let from = retags.seen;
-        retags
-            .made
-            .extend(self.mount[from..].iter().filter_map(|m| match m {
-                MountItem::Create { id, .. } => Some(*id),
-                _ => None,
-            }));
+        retags.made.extend(
+            (from..)
+                .zip(&self.mount[from..])
+                .filter_map(|(at, m)| match m {
+                    MountItem::Create { id, .. } => Some((*id, at as u32)),
+                    _ => None,
+                }),
+        );
         retags.seen = self.mount.len();
-        let made = retags.made.contains(&id);
+        let made = retags.made.get(&id).map(|&at| at as usize);
         self.retagging(self.mount.len() - from);
         made
     }
 
-    /// Drops the `Create` and `Insert` items the retagged views had before
-    /// they took their kind ([`Self::retag`]), in one pass.
+    /// The `Create` and `Insert` made view `id` has so far go, with the
+    /// others' in one pass ([`Self::drop_retagged`]).
+    fn unmake(&mut self, id: NodeId, made: usize) {
+        let then = self.mount.len();
+        let retags = self.retags.get_or_insert_default();
+        retags.made.remove(&id);
+        retags.unmade.insert(id, then);
+        retags.gone.push(made as u32);
+    }
+
+    /// Drops the `Create` and `Insert` items of the views unmade
+    /// ([`Self::unmake`]), in one pass. What was put below one of them goes
+    /// below the next sibling there at that item: the platform puts a view on
+    /// top when the one it goes below is not there.
     pub(super) fn drop_retagged(&mut self) {
         let Some(retags) = self.retags.as_deref_mut() else {
             return;
         };
-        if retags.retagged.is_empty() {
+        if retags.unmade.is_empty() {
             return;
         }
-        let retagged = std::mem::take(&mut retags.retagged);
-        let (seen, made) = (retags.seen, &mut retags.made);
+        let unmade = std::mem::take(&mut retags.unmade);
+        let mut gone = std::mem::take(&mut retags.gone);
+        gone.sort_unstable();
+        let mut gone = gone.into_iter().peekable();
+        let goes = |id: NodeId, i: usize| unmade.get(&id).is_some_and(|&then| i < then);
+        self.put_below_there(&goes);
         let mut at = 0;
         self.mount.retain(|m| {
             let i = at;
             at += 1;
-            let (MountItem::Create { id, .. } | MountItem::Insert { child: id, .. }) = m else {
-                return true;
-            };
-            if retagged.get(id).is_some_and(|&then| i < then) {
-                return false;
+            match m {
+                MountItem::Create { .. } => gone.next_if_eq(&(i as u32)).is_none(),
+                MountItem::Insert { child, .. } => !goes(*child, i),
+                _ => true,
             }
-            if i >= seen && matches!(m, MountItem::Create { .. }) {
-                made.insert(*id);
-            }
-            true
         });
-        retags.seen = self.mount.len();
+        // The items that stay moved: they are looked at again.
+        let retags = self.retags.get_or_insert_default();
+        retags.made.clear();
+        retags.seen = 0;
         self.retagging(at);
     }
 
@@ -749,23 +790,45 @@ impl<M: TextEngine> Core<M> {
         let shown = input.composing.as_deref().unwrap_or(&input.value);
         let placeholder = shown.is_empty() && !input.config.placeholder.is_empty();
         let multiline = input.config.multiline;
-        let text = self.input_text(
-            key,
-            if placeholder {
-                &input.config.placeholder
-            } else {
-                shown
-            },
-            placeholder,
-        );
-        let field = self.input_text(key, FIELD_SAMPLE, false);
+        let content = if placeholder {
+            &input.config.placeholder
+        } else {
+            shown
+        };
+        // Every key comes here: the style is resolved once for both texts, and
+        // the sample is built again only in another style.
+        let style = self.input_style(key, placeholder);
+        let text = self.input_text_in(&style, multiline, content);
+        // A placeholder's style is another one only without these.
+        let features = self.text_engine.supports_input_font_features();
+        let other = (placeholder && !features).then(|| self.input_style(key, false));
+        let field_style = other.as_ref().unwrap_or(&style);
+        let locale = Some(self.components.shaping_locale);
+        let max_lines = text.max_lines;
+        // A new input has no sample yet.
+        let created = self.nodes[key as usize].created;
+        let held = created.then(|| self.text_cx(layout).field.as_ref());
+        let field_stands = held.flatten().is_some_and(|field| {
+            let field = &field.text;
+            field.paragraph_strut.as_ref() == Some(field_style)
+                && field.max_lines == max_lines
+                && field.locale == locale
+        });
+        let field = (!field_stands)
+            .then(|| Arc::new(self.input_text_in(field_style, multiline, FIELD_SAMPLE)));
         let merge_paint_spans = self.merge_paint_spans();
         let cx = self.text_cx(layout);
         let same = cx.text.layout_eq_for(&text, merge_paint_spans);
-        let same_field = cx
-            .field
-            .as_ref()
-            .is_some_and(|f| f.text.layout_eq_for(&field, merge_paint_spans));
+        let field = match (field, cx.field.as_mut()) {
+            (Some(new), Some(f)) if f.text.layout_eq_for(&new, merge_paint_spans) => {
+                // Another color, say: measured the same, and kept to compare
+                // the next key's style with.
+                f.text = new;
+                None
+            }
+            (field, _) => field,
+        };
+        let same_field = field.is_none();
         let was_held = cx.held;
         let input = self.nodes[key as usize]
             .input
@@ -783,11 +846,8 @@ impl<M: TextEngine> Core<M> {
             *cx = TextContext::new_for(Arc::new(text), merge_paint_spans);
             cx.field = kept;
         }
-        if !same_field {
-            cx.field = Some(Box::new(TextContext::new_for(
-                Arc::new(field),
-                merge_paint_spans,
-            )));
+        if let Some(field) = field {
+            cx.field = Some(Box::new(TextContext::new_for(field, merge_paint_spans)));
         }
         let node = &self.nodes[key as usize];
         let can_skip = same_field
@@ -828,33 +888,53 @@ impl<M: TextEngine> Core<M> {
 
     /// `content` in the text style of input `key`, as it is measured.
     pub(super) fn input_text(&self, key: Key, content: &str, placeholder: bool) -> AttributedText {
+        let input = self.nodes[key as usize].input.as_ref();
+        let multiline = input.is_some_and(|i| i.config.multiline);
+        self.input_text_in(&self.input_style(key, placeholder), multiline, content)
+    }
+
+    /// The text style of input `key`, or of its placeholder.
+    fn input_style(&self, key: Key, placeholder: bool) -> ResolvedTextStyle {
         let node = &self.nodes[key as usize];
         let multiline = node.input.as_ref().is_some_and(|i| i.config.multiline);
-        let mut text = AttributedText {
-            max_lines: if multiline { 0 } else { 1 },
-            locale: Some(self.components.shaping_locale),
-            ..AttributedText::default()
-        };
         let style = self.inherited_text_style(key).inherit(&node.text_style);
         let multiplier = node
             .rare()
             .paragraph
             .font_multiplier(&self.font_scaling, style.font_size);
         let mut style = scaled(style, multiplier);
+        if multiline && style.line_height.0 > 0.0 {
+            style.line_height = self.text_engine.round_input_line_height(style.line_height);
+        }
         if !placeholder && !self.text_engine.supports_input_font_features() {
             style.font_feature_settings = Default::default();
             style.font_variation_settings = Default::default();
         }
-        text.paragraph_strut = Some(style);
+        style
+    }
+
+    /// `content` in an input's text `style` ([`Self::input_style`]).
+    fn input_text_in(
+        &self,
+        style: &ResolvedTextStyle,
+        multiline: bool,
+        content: &str,
+    ) -> AttributedText {
+        let mut text = AttributedText {
+            max_lines: if multiline { 0 } else { 1 },
+            locale: Some(self.components.shaping_locale),
+            ..AttributedText::default()
+        };
+        text.paragraph_strut = Some(*style);
         if multiline {
-            text.push(&broken_runs(content), style);
+            text.push(&broken_runs(content), *style);
         } else {
-            text.push(content, style);
+            text.push(content, *style);
         }
         // An empty last line still takes space (a trailing line break, or no
         // text at all).
         if content.is_empty() || (multiline && content.ends_with('\n')) {
-            text.push("\u{200b}", style);
+            text.push("\u{200b}", *style);
         }
         text
     }

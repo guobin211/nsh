@@ -6,16 +6,18 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use nsh_base::{
-    DataTableApi, DataTableCell, DataTableCellPosition, DataTableCellRange, DataTableColumn,
-    DataTableColumnGroup, DataTableColumnMove, DataTableRows, DataTableSelection, DataTableSort,
-    DataTableSortDirection, ScrollbarLook, ScrollbarTheme, data_table, dialog, popover,
-    resize_handle,
+    DataTableApi, DataTableCell, DataTableCellClass, DataTableCellPosition, DataTableCellRange,
+    DataTableColumn, DataTableColumnGroup, DataTableColumnMove, DataTableRows, DataTableSelection,
+    DataTableSort, DataTableSortDirection, ScrollbarLook, ScrollbarTheme, data_table, dialog,
+    input, popover, resize_handle,
 };
 use nsh_core::{
-    Command, Cursor, MountItem, NodeId, Size,
+    ApproxTextEngine, AttributedText, Command, Cursor, FontVariant, MountItem, NodeId, Size,
+    TextEngine, TextLayout,
     platform::{Environment, Idiom, Os},
     prelude::*,
 };
@@ -215,7 +217,7 @@ fn voiceover_reaches_the_cells_and_titles() {
 /// Android's host reads a row group that takes no pointer in the scroll
 /// view over it (`Box.rowsLayer`), so a screen reader reads the rows in view
 /// before it scrolls on; the box over them is then no element. Elsewhere
-/// the layers have no accessibility of their own.
+/// the rows' layer has no accessibility of its own.
 #[test]
 fn android_reads_the_rows_in_the_scroll_view_over_them() {
     for os in [Os::Android, Os::MacOs] {
@@ -237,8 +239,10 @@ fn android_reads_the_rows_in_the_scroll_view_over_them() {
                 let MountItem::ViewProps { props, .. } = item else {
                     continue;
                 };
-                if props.accessibility.role == AccessibilityRole::RowGroup {
-                    assert_eq!(props.pointer_events, PointerEvents::None);
+                // The desktops' hit layer is one too, which takes the pointer.
+                if props.accessibility.role == AccessibilityRole::RowGroup
+                    && props.pointer_events == PointerEvents::None
+                {
                     *into_groups.lock().unwrap() += 1;
                 }
                 if props.accessibility.accessible == Some(false) {
@@ -546,6 +550,130 @@ fn auto_fit_keeps_a_width_set_before_data_arrives() {
         "{:?}",
         app.screen().texts()
     );
+}
+
+/// [`ApproxTextEngine`] with bold text half as wide again and tabular
+/// figures a quarter: the approximate one gives every font one width.
+struct WeighedText;
+
+impl TextEngine for WeighedText {
+    type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+    fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+        let mut text = text.clone();
+        for span in &mut text.spans {
+            if span.style.font_weight >= 700 {
+                span.style.font_size *= 1.5;
+            }
+            if span.style.font_variant.0 & FontVariant::TABULAR_NUMS != 0 {
+                span.style.font_size *= 1.25;
+            }
+        }
+        ApproxTextEngine.prepare(&text)
+    }
+
+    fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        ApproxTextEngine.measure(prepared, max_width)
+    }
+
+    fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+        ApproxTextEngine.layout(prepared, size)
+    }
+}
+
+/// Columns whose classes change the font of their cells, a class of each
+/// kind; `fit` fits them all by the ref, after `auto_fit` or without it.
+fn classed_fits(auto_fit: bool) -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let seen = signal(String::new());
+    const KEYS: [&str; 9] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let read = move || {
+        let widths = table.api::<DataTableApi>().unwrap().column_widths();
+        let widths: Vec<_> = widths.iter().map(|w| w.0).collect();
+        seen.set(format!("Widths {widths:?}"));
+    };
+    on_key("f8", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        for key in KEYS {
+            api.fit_column(key.into()).unwrap();
+        }
+        read();
+    });
+    on_key("f9", move |_| read());
+    let columns = move || {
+        KEYS.map(|key| {
+            let mut c = column(key);
+            c.auto_fit = auto_fit;
+            match key {
+                "b" => c.cell_class = Some("tabular-nums".into()),
+                "c" => c.cell_class = Some("font-bold".into()),
+                "d" => c.cell_class = Some("text-red-500".into()),
+                "e" => c.positive_class = Some("font-bold".into()),
+                "f" => c.negative_class = Some("font-bold".into()),
+                "h" => c.cell_class = Some("text-[20px]".into()),
+                "i" => {
+                    c.cell_class = Some("font-bold".into());
+                    c.positive_class = Some("font-normal".into());
+                }
+                _ => {}
+            }
+            c
+        })
+        .to_vec()
+    };
+    let mut rows = DataTableRows::new(2);
+    for key in KEYS {
+        rows = rows.texts(key, ["+123456789", "0"]);
+    }
+    let mut mark = DataTableCellClass::default();
+    (mark.row, mark.column, mark.class) = (0, 6, "font-bold".into());
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .h(px(120.0))
+                .font_size(px(10.0))
+                .columns(columns)
+                .cell_classes(vec![mark])
+                .data(rows),
+        )
+        .child(text(move || seen.get()))
+}
+
+#[component]
+fn AutoFitClasses() -> impl IntoElement {
+    classed_fits(true)
+}
+
+#[component]
+fn FitColumnClasses() -> impl IntoElement {
+    classed_fits(false)
+}
+
+/// Ten characters of 5.5 points, in each column's font. Only the rise in
+/// `e` is drawn bold, and nothing in `f` falls.
+const CLASSED_WIDTHS: &str = "Widths [55.0, 69.0, 83.0, 55.0, 83.0, 55.0, 83.0, 110.0, 55.0]";
+
+fn fits_classes<C: Component<Props = ()>>(key: &str) {
+    let config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
+    };
+    let mut app = Headless::start_with_text_engine(config, || WeighedText).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("+123456789").unwrap();
+    app.press_key(key).unwrap();
+    assert!(app.shows(CLASSED_WIDTHS), "{:?}", app.screen().texts());
+}
+
+#[test]
+fn auto_fit_measures_cells_in_the_font_of_their_classes() {
+    fits_classes::<AutoFitClasses>("f9");
+}
+
+#[test]
+fn fit_column_measures_cells_in_the_font_of_their_classes() {
+    fits_classes::<FitColumnClasses>("f8");
 }
 
 const LATE_TEXT: &str = "A long cell below the first short one in a sparse column";
@@ -1003,6 +1131,198 @@ fn horizontal_slots_switch_content_paths_for_the_current_column() {
     app.wait_for("Rendered c1 value1").unwrap();
 }
 
+/// Cells the app draws, in a table F6 makes shorter.
+#[component]
+fn DrawnRows() -> impl IntoElement {
+    let height = signal(200.0);
+    on_key("f6", move |_| height.set(100.0));
+    let cells = || (0..400).map(|i| i.to_string());
+    view()
+        .child(
+            data_table()
+                .test_id("table")
+                .h(move || px(height.get()))
+                .row_height(px(28.0))
+                .columns(vec![column("a"), column("b")])
+                .data(
+                    DataTableRows::new(400)
+                        .texts("a", cells())
+                        .texts("b", cells()),
+                )
+                .render_cell(|cell: &DataTableCell| text(format!("{}{}", cell.key, cell.text))),
+        )
+        .child(text(move || format!("Height {}", height.get())))
+}
+
+/// #8374: the views of a row that leaves go in the batch that makes those
+/// of the row that comes, not in one of their own.
+#[test]
+fn drawn_cells_that_come_replace_those_that_left() {
+    let mut app = start::<DrawnRows>();
+    app.wait_for("a0").unwrap();
+    let mut offset = 0.0;
+    let mut turn = |app: &mut Headless, points: f32| {
+        for _ in 0..30 {
+            app.wheel("id:table", point(px(0.0), px(points))).unwrap();
+        }
+        offset += points * 30.0;
+        // The rows in view are drawn (the first one whole there).
+        let first = (offset / 28.0).ceil();
+        app.wait_for(&format!("a{first}")).unwrap();
+        app.wait_for(&format!("b{}", first + 1.0)).unwrap();
+        app.idle(Duration::from_millis(50)).unwrap();
+    };
+    // Past the first rows, where the window grows.
+    turn(&mut app, 9.0);
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let seen = batches.clone();
+    app.observe(move |_, batch| {
+        let count = |f: fn(&MountItem) -> bool| batch.items.iter().filter(|i| f(i)).count();
+        let made = count(|i| matches!(i, MountItem::Create { .. }));
+        let dropped = count(|i| matches!(i, MountItem::Delete { .. }));
+        if made + dropped > 0 {
+            seen.lock().unwrap().push((made, dropped));
+        }
+    });
+    let mut check = |app: &mut Headless, turns: &[f32]| {
+        for &points in turns {
+            batches.lock().unwrap().clear();
+            turn(app, points);
+            let batches = batches.lock().unwrap();
+            for (made, dropped) in batches.iter() {
+                assert_eq!(made, dropped, "{batches:?}");
+            }
+        }
+    };
+    // Within the reach, back, and past it.
+    check(&mut app, &[9.0, -5.0, 150.0]);
+    // Shorter, where it has slots to spare, row by row.
+    app.press_key("f6").unwrap();
+    app.wait_for("Height 100").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    check(&mut app, &[9.0, -5.0]);
+}
+
+/// Cells that hold what is their row's: an input's draft.
+#[component]
+fn DraftRows() -> impl IntoElement {
+    let selected = signal(None);
+    view()
+        .child(
+            data_table()
+                .test_id("table")
+                .h(px(200.0))
+                .row_height(px(28.0))
+                .row_selectable(true)
+                .columns(vec![column("a"), column("b")])
+                .data(DataTableRows::new(400).texts("b", (0..400).map(|i| format!("row{i}"))))
+                .on_selection_change(move |s: &Option<DataTableSelection>| {
+                    selected.set(s.and_then(|s| s.row));
+                })
+                .render_cell(move |cell: &DataTableCell| {
+                    if cell.key == "a" {
+                        input()
+                            .test_id(&format!("draft{}", cell.row))
+                            .into_element()
+                    } else {
+                        text(cell.text.clone()).into_element()
+                    }
+                }),
+        )
+        .child(text(move || format!("Selected {:?}", selected.get())))
+}
+
+/// #8374: a row that comes takes the slot of one that left, not what its
+/// cells held. A cell rendered again for its own row keeps it.
+#[test]
+fn what_a_drawn_cell_holds_leaves_with_its_row() {
+    // Rows that come one at a time, and several at once.
+    for step in [9.0, 60.0, 150.0] {
+        let mut app = start::<DraftRows>();
+        app.wait_for("row0").unwrap();
+        app.wheel("id:table", point(px(0.0), px(280.0))).unwrap();
+        app.wait_for("row12").unwrap();
+        app.type_text("id:draft12", "hello").unwrap();
+        app.press("text:row12").unwrap();
+        app.wait_for("Selected Some(12)").unwrap();
+        let draft = |app: &Headless, row: usize| {
+            let draft = app.screen().input_text(&format!("id:draft{row}"));
+            draft.unwrap().unwrap_or_default().to_owned()
+        };
+        assert_eq!(draft(&app, 12), "hello");
+        for turn in 1..=(1200.0 / step) as usize {
+            app.wheel("id:table", point(px(0.0), px(step))).unwrap();
+            // The rows below row 12, in view and in reach.
+            let first = ((280.0 + step * turn as f32) / 28.0) as usize + 3;
+            app.wait_for(&format!("row{first}")).unwrap();
+            for row in first..first + 6 {
+                assert_eq!(draft(&app, row), "", "{step} points a turn, row {row}");
+            }
+        }
+    }
+}
+
+/// Cells with a button: which row's has the focus (F6 gives it to row
+/// 12's), which was pressed.
+#[component]
+fn ButtonRows() -> impl IntoElement {
+    let target = element_ref();
+    let button = target;
+    on_key("f6", move |_| target.focus());
+    let focused = signal(None);
+    let opened = signal(Vec::new());
+    view()
+        .child(
+            data_table()
+                .test_id("table")
+                .h(px(200.0))
+                .row_height(px(28.0))
+                .columns(vec![column("a")])
+                .data(DataTableRows::new(400).texts("a", (0..400).map(|i| format!("row{i}"))))
+                .render_cell(move |cell: &DataTableCell| {
+                    let row = cell.row;
+                    view()
+                        .focusable(true)
+                        .map(|v| match row {
+                            12 => v.element_ref(&button),
+                            _ => v,
+                        })
+                        .on_focus(move || focused.set(Some(row)))
+                        .on_press(move || opened.update(|rows| rows.push(row)))
+                        .child(text(cell.text.clone()))
+                }),
+        )
+        .child(text(move || format!("Focused {:?}", focused.get())))
+        .child(text(move || format!("Opened {:?}", opened.get())))
+}
+
+/// The focus is not on the row that takes the slot of the focused one.
+#[test]
+fn the_focus_in_a_drawn_cell_leaves_with_its_row() {
+    for step in [9.0, 60.0, 150.0] {
+        let mut app = start::<ButtonRows>();
+        app.wait_for("row0").unwrap();
+        app.wheel("id:table", point(px(0.0), px(280.0))).unwrap();
+        app.wait_for("row12").unwrap();
+        app.press_key("f6").unwrap();
+        app.wait_for("Focused Some(12)").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("Opened [12]").unwrap();
+        for turn in 1..=(1200.0 / step) as usize {
+            app.wheel("id:table", point(px(0.0), px(step))).unwrap();
+            let first = ((280.0 + step * turn as f32) / 28.0) as usize + 3;
+            app.wait_for(&format!("row{first}")).unwrap();
+            // Row 12's own while it is in reach, then no row's.
+            app.press_key("enter").unwrap();
+        }
+        let opened = app.screen().texts();
+        let opened = opened.iter().find(|text| text.starts_with("Opened"));
+        let rows = opened.unwrap().trim_start_matches("Opened ");
+        let rows: Vec<u32> = serde_json::from_str(rows).unwrap();
+        assert!(rows.iter().all(|&row| row == 12), "{step} points: {rows:?}");
+    }
+}
+
 /// The table's renderer draws the cells of columns without their own.
 #[component]
 fn ColumnRendererOverTable() -> impl IntoElement {
@@ -1292,13 +1612,25 @@ fn copy_uses_the_whole_range_in_display_order() {
     app.press("id:select-range").unwrap();
     app.wait_for("A5").unwrap();
     assert!(!app.shows("A3"));
-    let expected =
-        Some("\t\t\nA3\t\"line\nbreak\"\t1\nA4\t\"tab\tcell\"\t2\nA5\t\"quoted \"\"value\"\"\"\t3");
+    let expected_text =
+        "\t\t\nA3\t\"line\nbreak\"\t1\nA4\t\"tab\tcell\"\t2\nA5\t\"quoted \"\"value\"\"\"\t3";
+    let expected_html = concat!(
+        r#"<table style="white-space: pre-wrap;"><tbody>"#,
+        "<tr><td></td><td></td><td></td></tr>",
+        r#"<tr><td>A3</td><td><p><span>line<br style="mso-data-placement:same-cell">break</span></p></td><td>1</td></tr>"#,
+        "<tr><td>A4</td><td>tab\tcell</td><td>2</td></tr>",
+        "<tr><td>A5</td><td>quoted &quot;value&quot;</td><td>3</td></tr>",
+        "</tbody></table>",
+    );
     app.press_key("mod+c").unwrap();
-    assert_eq!(app.screen().clipboard(), expected);
+    let item = app.screen().clipboard_item().unwrap();
+    assert_eq!(item.text, expected_text);
+    assert_eq!(item.html.as_deref(), Some(expected_html));
     app.set_clipboard(None);
     app.press("id:copy-range").unwrap();
-    assert_eq!(app.screen().clipboard(), expected);
+    let item = app.screen().clipboard_item().unwrap();
+    assert_eq!(item.text, expected_text);
+    assert_eq!(item.html.as_deref(), Some(expected_html));
 }
 
 #[test]
@@ -1308,11 +1640,513 @@ fn copying_a_range_over_the_row_limit_keeps_every_selected_column() {
     app.press("id:copy-large-range").unwrap();
 
     let screen = app.screen();
-    let text = screen.clipboard().unwrap();
+    let item = screen.clipboard_item().unwrap();
+    let text = item.text.as_str();
     assert!(text.starts_with("\t\t\nA3\t\"line\nbreak\"\t1\n"));
     assert!(text.ends_with("\t\t99998\nlast copied\t\t99999"));
     // There are 99,999 row separators and one newline inside a quoted cell.
     assert_eq!(text.matches('\n').count(), 100_000);
+    // 100,000 * 3 cells exceeds COPY_HTML_CELLS, so HTML is omitted.
+    assert_eq!(item.html, None);
+}
+
+#[component]
+fn CopyHtmlLimits() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let rows = DataTableRows::new(5_001)
+        .texts("a", (0..5_001).map(|i| format!("r{i}")))
+        .texts("b", (0..5_001).map(|i| format!("c{i}")));
+    for (key, last_row) in [("f5", 4_999), ("f6", 5_000), ("f7", 1)] {
+        on_key(key, move |_| {
+            let api = table.api::<DataTableApi>().unwrap();
+            let mut selected = DataTableSelection::default();
+            selected.range = Some(DataTableCellRange::new(
+                DataTableCellPosition::new(0, 0),
+                DataTableCellPosition::new(last_row, 1),
+            ));
+            api.select(Some(selected));
+            api.copy();
+        });
+    }
+    data_table()
+        .component_ref(&table)
+        .h(px(120.0))
+        .cell_selectable(true)
+        .columns(vec![column("a"), column("b")])
+        .data(rows)
+}
+
+#[component]
+fn CopyHtmlByteLimit() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let value = "a".repeat(6_000);
+    let rows = DataTableRows::new(100)
+        .texts("a", std::iter::repeat_n(value.as_str(), 100))
+        .texts("b", std::iter::repeat_n(value.as_str(), 100));
+    on_key("f5", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let mut selected = DataTableSelection::default();
+        selected.range = Some(DataTableCellRange::new(
+            DataTableCellPosition::new(0, 0),
+            DataTableCellPosition::new(99, 1),
+        ));
+        api.select(Some(selected));
+        api.copy();
+    });
+    data_table()
+        .component_ref(&table)
+        .h(px(120.0))
+        .cell_selectable(true)
+        .columns(vec![column("a"), column("b")])
+        .data(rows)
+}
+
+#[test]
+fn copying_a_range_skips_html_past_the_cell_limit() {
+    let mut app = start::<CopyHtmlLimits>();
+    // 5,000 * 2 = 10,000 cells (at the limit): HTML is included.
+    app.press_key("f5").unwrap();
+    let screen = app.screen();
+    let item = screen.clipboard_item().unwrap();
+    let html = item.html.as_deref().expect("10,000 cells include HTML");
+    assert_eq!(html.matches("<tr>").count(), 5_000);
+    assert_eq!(html.matches("<td>").count(), 10_000);
+    assert_eq!(item.text.matches('\n').count(), 4_999);
+
+    // 5,001 * 2 = 10,002 cells (past the limit): plain text only.
+    app.set_clipboard(None);
+    app.press_key("f6").unwrap();
+    let screen = app.screen();
+    let item = screen.clipboard_item().unwrap();
+    assert_eq!(item.html, None);
+    assert!(item.text.starts_with("r0\tc0\n"));
+    assert!(item.text.ends_with("\nr5000\tc5000"));
+    assert_eq!(item.text.matches('\n').count(), 5_000);
+}
+
+#[test]
+fn copying_a_range_skips_html_past_the_byte_limit() {
+    let mut app = start::<CopyHtmlByteLimit>();
+    app.press_key("f5").unwrap();
+    let screen = app.screen();
+    let item = screen.clipboard_item().unwrap();
+    assert_eq!(item.html, None);
+    assert_eq!(item.text.matches('\n').count(), 99);
+    assert_eq!(item.text.len(), 100 * (6_000 * 2 + 1) + 99);
+}
+
+#[component]
+fn CopyHtmlHugeCells() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let long_lines = "abcd\n".repeat(1_040_000);
+    let many_breaks = "\n".repeat(500_000);
+    let rows = DataTableRows::new(4).texts(
+        "a",
+        [
+            long_lines.as_str(),
+            long_lines.as_str(),
+            many_breaks.as_str(),
+            many_breaks.as_str(),
+        ],
+    );
+    for (key, start_row) in [("f5", 0), ("f6", 2)] {
+        on_key(key, move |_| {
+            let api = table.api::<DataTableApi>().unwrap();
+            let mut selected = DataTableSelection::default();
+            selected.range = Some(DataTableCellRange::new(
+                DataTableCellPosition::new(start_row, 0),
+                DataTableCellPosition::new(start_row + 1, 0),
+            ));
+            api.select(Some(selected));
+            api.copy();
+        });
+    }
+    data_table()
+        .component_ref(&table)
+        .h(px(120.0))
+        .cell_selectable(true)
+        .columns(vec![column("a")])
+        .data(rows)
+}
+
+#[test]
+fn copying_huge_or_break_heavy_cells_keeps_exact_tsv_and_omits_html() {
+    let mut app = start::<CopyHtmlHugeCells>();
+
+    let long_cell = "abcd\n".repeat(1_040_000);
+    let expected_long = format!("\"{long_cell}\"\n\"{long_cell}\"");
+    app.press_key("f5").unwrap();
+    let item = app.screen().clipboard_item().unwrap();
+    assert_eq!(item.html, None);
+    assert_eq!(item.text, expected_long);
+
+    app.set_clipboard(None);
+    let breaks_cell = "\n".repeat(500_000);
+    let expected_breaks = format!("\"{breaks_cell}\"\n\"{breaks_cell}\"");
+    app.press_key("f6").unwrap();
+    let item = app.screen().clipboard_item().unwrap();
+    assert_eq!(item.html, None);
+    assert_eq!(item.text, expected_breaks);
+}
+
+#[test]
+fn copying_a_range_in_a_terminal_keeps_plain_text_only() {
+    let mut app = on(
+        EngineConfig::new(nsh_testing::windowed_root::<CopyHtmlLimits>()),
+        Idiom::Terminal,
+    );
+    app.press_key("f7").unwrap();
+    let screen = app.screen();
+    let item = screen.clipboard_item().unwrap();
+    assert_eq!(item.text, "r0\tc0\nr1\tc1");
+    assert_eq!(item.html, None);
+}
+
+#[component]
+fn CopyHtmlEdges() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let mut last = column("last");
+    last.fixed = nsh_base::data_table::ColumnFixed::Right;
+    let mut hidden = column("hidden");
+    hidden.hidden = true;
+    let mut middle = column("middle");
+    middle.selectable = Some(false);
+    let rows = DataTableRows::new(5)
+        .texts(
+            "first",
+            ["  a  b  ", "line\nbreak", "\na", "   \n   ", "plain"],
+        )
+        .texts(
+            "middle",
+            ["   ", "crlf\r\nend", "a\n", "<tag> & \"q\"", "ok"],
+        )
+        .texts("last", ["\t", "tab\tcell", "\n", "", "end"])
+        .texts("hidden", ["skip"; 5]);
+    on_key("f5", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let mut selected = DataTableSelection::default();
+        selected.range = Some(DataTableCellRange::new(
+            DataTableCellPosition::new(6, 2),
+            DataTableCellPosition::new(0, 1),
+        ));
+        api.select(Some(selected));
+        api.copy();
+    });
+    on_key("f6", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let mut selected = DataTableSelection::default();
+        selected.row = Some(1);
+        selected.column = Some(1);
+        api.select(Some(selected));
+        api.copy();
+    });
+    on_key("f7", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let mut selected = DataTableSelection::default();
+        selected.range = Some(DataTableCellRange::new(
+            DataTableCellPosition::new(1, 1),
+            DataTableCellPosition::new(1, 1),
+        ));
+        api.select(Some(selected));
+        api.copy();
+    });
+    on_key("f8", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let mut selected = DataTableSelection::default();
+        selected.row = Some(1);
+        api.select(Some(selected));
+        api.copy();
+    });
+    on_key("f9", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let mut selected = DataTableSelection::default();
+        selected.column = Some(1);
+        api.select(Some(selected));
+        api.copy();
+    });
+    data_table()
+        .component_ref(&table)
+        .h(px(120.0))
+        .cell_selectable(true)
+        .row_selectable(true)
+        .column_selectable(true)
+        .row_count(7u32)
+        .data_start(1)
+        .columns(vec![
+            column("outside"),
+            column("first"),
+            last,
+            hidden,
+            middle,
+        ])
+        .data(rows)
+}
+
+fn rich_editor_cell_tokens(cell: &nsh_base::rich_editor::model::Node) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in cell.content().iter() {
+        for child in p.content().iter() {
+            if let Some(t) = child.text() {
+                out.push(t.to_owned());
+            } else if child.ty().name() == "hardBreak" {
+                out.push("<br>".to_owned());
+            } else {
+                out.push(format!("<{}>", child.ty().name()));
+            }
+        }
+    }
+    out
+}
+
+fn rich_editor_table_tokens(table: &nsh_base::rich_editor::model::Node) -> Vec<Vec<Vec<String>>> {
+    table
+        .content()
+        .iter()
+        .map(|row| row.content().iter().map(rich_editor_cell_tokens).collect())
+        .collect()
+}
+
+fn make_rich_session(
+    with_tables: bool,
+    doc_json: serde_json::Value,
+) -> nsh_base::rich_editor::view::EditorSession {
+    use nsh_base::rich_editor::{
+        extensions::{ExtensionManager, kit},
+        state::{EditorState, EditorStateConfig},
+        view::{EditorSession, NodeViews},
+    };
+    let exts = if with_tables {
+        vec![kit::starter_kit(), kit::table_kit()]
+    } else {
+        vec![kit::starter_kit()]
+    };
+    let manager = ExtensionManager::with_core(exts).unwrap();
+    let schema = manager.schema().clone();
+    let doc = schema.node_from_json(&doc_json).unwrap();
+    let state = EditorState::create(
+        EditorStateConfig::new(schema)
+            .doc(doc)
+            .plugins(manager.plugins()),
+    )
+    .unwrap();
+    EditorSession::new(state, NodeViews::new())
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct EditorHostProps {
+    session: Option<nsh_base::rich_editor::view::EditorSession>,
+}
+
+#[component]
+fn EditorHost(props: EditorHostProps) -> impl IntoElement {
+    let session = props.session.expect("an editor session");
+    let rev = signal(0_u32);
+    view()
+        .child(
+            nsh_base::rich_editor::view::rich_editor()
+                .test_id("editor")
+                .h(px(200.0))
+                .editor(session)
+                .on_change(move |_: &_| rev.update(|n| *n += 1)),
+        )
+        .child(text(move || format!("rev {}", rev.get())))
+}
+
+fn start_editor(session: nsh_base::rich_editor::view::EditorSession) -> Headless {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root_with::<
+        EditorHost,
+    >(move || EditorHostProps {
+        session: Some(session.clone()),
+    })));
+    app.wait_for("rev 0").unwrap();
+    app
+}
+
+#[test]
+fn copying_a_range_with_edge_cases_round_trips_into_rich_editor_and_keeps_singles_plain() {
+    use nsh_base::rich_editor::{state::TextSelection, tables::TableMap};
+    use serde_json::json;
+
+    let mut table_app = start::<CopyHtmlEdges>();
+    // Multi-cell reverse range spanning hidden, non-selectable, fixed-right, and unloaded rows.
+    table_app.press_key("f5").unwrap();
+    let item = table_app.screen().clipboard_item().unwrap().clone();
+    let html = item
+        .html
+        .as_deref()
+        .expect("multi-cell range includes HTML");
+    assert!(html.starts_with(r#"<table style="white-space: pre-wrap;"><tbody>"#));
+    assert!(html.ends_with("</tbody></table>"));
+    let expected_tsv = concat!(
+        "\t\t\n",
+        "  a  b  \t   \t\"\t\"\n",
+        "\"line\nbreak\"\t\"crlf\r\nend\"\t\"tab\tcell\"\n",
+        "\"\na\"\t\"a\n\"\t\"\n\"\n",
+        "\"   \n   \"\t\"<tag> & \"\"q\"\"\"\t\n",
+        "plain\tok\tend\n",
+        "\t\t",
+    );
+    assert_eq!(item.text, expected_tsv);
+
+    // Single cell, 1x1 range, row, and column stay plain-text-only.
+    for (key, expected) in [
+        ("f6", "  a  b  "),
+        ("f7", "  a  b  "),
+        ("f8", "\t  a  b  \t   \t\t"),
+    ] {
+        table_app.set_clipboard(None);
+        table_app.press_key(key).unwrap();
+        let single = table_app.screen().clipboard_item().unwrap();
+        assert_eq!(single.text, expected);
+        assert_eq!(single.html, None, "{key} must stay plain text");
+    }
+    table_app.set_clipboard(None);
+    table_app.press_key("f9").unwrap();
+    assert_eq!(
+        table_app.screen().clipboard_item().unwrap().html,
+        None,
+        "column copy must stay plain text"
+    );
+
+    let expected_cells: Vec<Vec<Vec<&str>>> = vec![
+        vec![vec![], vec![], vec![]],
+        vec![vec!["  a  b  "], vec!["   "], vec!["\t"]],
+        vec![
+            vec!["line", "<br>", "break"],
+            vec!["crlf", "<br>", "end"],
+            vec!["tab\tcell"],
+        ],
+        vec![vec!["<br>", "a"], vec!["a", "<br>"], vec!["<br>"]],
+        vec![vec!["   ", "<br>", "   "], vec!["<tag> & \"q\""], vec![]],
+        vec![vec!["plain"], vec!["ok"], vec!["end"]],
+        vec![vec![], vec![], vec![]],
+    ];
+    let to_owned = |rows: &[Vec<Vec<&str>>]| -> Vec<Vec<Vec<String>>> {
+        rows.iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| c.iter().map(|s| (*s).to_owned()).collect())
+                    .collect()
+            })
+            .collect()
+    };
+
+    let mut paste = nsh_core::PasteEvent::default();
+    paste.text = item.text.clone();
+    paste.html = html.to_owned();
+
+    // 1. Paste into an empty RichEditor with [StarterKit, TableKit] and edit a pasted cell.
+    let empty_doc = json!({"type": "doc", "content": [{"type": "paragraph"}]});
+    let session = make_rich_session(true, empty_doc);
+    let mut editor = start_editor(session.clone());
+    editor.paste("id:editor", &paste).unwrap();
+    editor.wait_for("rev 1").unwrap();
+    drop(editor);
+    let doc = session.state().doc().clone();
+    doc.check().unwrap();
+    let pasted_table = doc.child(0);
+    assert_eq!(pasted_table.ty().name(), "table");
+    assert!(TableMap::get(pasted_table).problems.is_empty());
+    assert_eq!(
+        rich_editor_table_tokens(pasted_table),
+        to_owned(&expected_cells)
+    );
+
+    let mut row5_pos = 1;
+    for r in 0..5 {
+        row5_pos += pasted_table.child(r).node_size();
+    }
+    let from = row5_pos + 3;
+    let state = session.state();
+    let mut tr = state.tr();
+    tr.insert_text("edited", Some(from), Some(from + "plain".len()));
+    session.dispatch(tr).unwrap();
+    let edited_doc = session.state().doc().clone();
+    edited_doc.check().unwrap();
+    let edited_table = edited_doc.child(0);
+    assert!(TableMap::get(edited_table).problems.is_empty());
+    assert_eq!(
+        rich_editor_cell_tokens(edited_table.child(5).child(0)),
+        vec!["edited"]
+    );
+
+    // 2. Paste into cell (1, 1) of an existing 2x2 table; the table grows to 8x4.
+    let td = |s: &str| {
+        json!({"type": "tableCell", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": s}]}
+        ]})
+    };
+    let existing = json!({"type": "doc", "content": [{
+        "type": "table",
+        "content": [
+            {"type": "tableRow", "content": [td("r0c0"), td("r0c1")]},
+            {"type": "tableRow", "content": [td("r1c0"), td("r1c1")]}
+        ]
+    }]});
+    let session = make_rich_session(true, existing);
+    let init_doc = session.state().doc().clone();
+    let init_table = init_doc.child(0);
+    let cell11_pos =
+        1 + init_table.child(0).node_size() + 1 + init_table.child(1).child(0).node_size() + 2;
+    let state = session.state();
+    let mut tr = state.tr();
+    tr.set_selection(TextSelection::create(&init_doc, cell11_pos, None));
+    session.dispatch(tr).unwrap();
+    let mut editor = start_editor(session.clone());
+    editor.paste("id:editor", &paste).unwrap();
+    editor.wait_for("rev 1").unwrap();
+    let after_doc = session.state().doc().clone();
+    after_doc.check().unwrap();
+    let after_table = after_doc.child(0);
+    assert!(TableMap::get(after_table).problems.is_empty());
+    assert_eq!(after_table.child_count(), 8);
+    assert_eq!(
+        rich_editor_cell_tokens(after_table.child(0).child(0)),
+        vec!["r0c0"]
+    );
+    assert_eq!(
+        rich_editor_cell_tokens(after_table.child(0).child(1)),
+        vec!["r0c1"]
+    );
+    assert_eq!(
+        rich_editor_cell_tokens(after_table.child(1).child(0)),
+        vec!["r1c0"]
+    );
+    let pasted_slice: Vec<Vec<Vec<String>>> = (1..8)
+        .map(|r| {
+            let row = after_table.child(r);
+            assert_eq!(row.child_count(), 4);
+            (1..4)
+                .map(|c| rich_editor_cell_tokens(row.child(c)))
+                .collect()
+        })
+        .collect();
+    assert_eq!(pasted_slice, to_owned(&expected_cells));
+
+    // 3. RichEditor without TableKit still parses cleanly, and plain-text paste matches TSV.
+    let plain_doc = json!({"type": "doc", "content": [{"type": "paragraph"}]});
+    let no_table_session = make_rich_session(false, plain_doc.clone());
+    let mut editor = start_editor(no_table_session.clone());
+    editor.paste("id:editor", &paste).unwrap();
+    editor.wait_for("rev 1").unwrap();
+    let no_table_doc = no_table_session.state().doc().clone();
+    no_table_doc.check().unwrap();
+    let body = no_table_doc.text_content();
+    for needle in ["  a  b  ", "line", "break", "<tag> & \"q\"", "plain"] {
+        assert!(body.contains(needle), "missing {needle:?} in {body:?}");
+    }
+
+    let plain_session = make_rich_session(false, plain_doc);
+    assert!(plain_session.paste_text(&item.text));
+    let pasted_plain = plain_session.state().doc().clone();
+    pasted_plain.check().unwrap();
+    let joined = pasted_plain
+        .content()
+        .iter()
+        .map(nsh_base::rich_editor::model::Node::text_content)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(joined, item.text.replace("\r\n", "\n"));
 }
 
 #[component]
@@ -1359,11 +2193,15 @@ fn copying_rows_and_columns_keeps_raw_fields_and_gaps_outside_the_window() {
     for (key, expected) in [("f5", "\t"), ("f6", "a\t\"b\"\r\nc\t1"), ("f7", "\t")] {
         app.set_clipboard(None);
         app.press_key(key).unwrap();
-        assert_eq!(app.screen().clipboard(), Some(expected));
+        let item = app.screen().clipboard_item().unwrap();
+        assert_eq!(item.text, expected);
+        assert_eq!(item.html, None);
     }
     app.press_key("f8").unwrap();
     let screen = app.screen();
-    let copied = screen.clipboard().unwrap();
+    let item = screen.clipboard_item().unwrap();
+    assert_eq!(item.html, None);
+    let copied = item.text.as_str();
     let tail = copied.strip_prefix("\n\na\t\"b\"\r\nc\nd").unwrap();
     assert_eq!(tail.len(), 100_000 - 4);
     assert!(tail.bytes().all(|b| b == b'\n'));
@@ -3731,6 +4569,78 @@ fn a_column_resize_the_system_cancels_restores_the_width_and_is_no_tap() {
         .unwrap();
 }
 
+/// A table whose app keeps the widths it reports and gives them back.
+#[component]
+fn WidthsGivenBack() -> impl IntoElement {
+    let width = signal(px(100.0));
+    let resizes = signal(0_u32);
+    view()
+        .child(
+            data_table()
+                .h(px(140.0))
+                .row_header(false)
+                .resizable_columns(true)
+                .columns(move || {
+                    let mut symbol = column("symbol");
+                    symbol.width = Some(width.get());
+                    symbol.fit_padding = Some(px(250.0));
+                    symbol.max_width = Some(px(200.0));
+                    vec![symbol, column("last")]
+                })
+                .row_count(Some(1))
+                .on_column_resize(move |event: &nsh_base::DataTableEvent| {
+                    if let nsh_base::DataTableEvent::ColumnResize(_, to) = event {
+                        width.set(*to);
+                        resizes.update(|n| *n += 1);
+                    }
+                }),
+        )
+        .child(text(move || {
+            format!("Width {} resizes {}", width.get().0, resizes.get())
+        }))
+}
+
+#[test]
+fn a_column_resize_goes_on_while_the_app_gives_the_width_back() {
+    let resize = |pointer: u32, last: TouchAction| {
+        let to = |x: f32| TouchAction::Move {
+            position: point(px(x), px(10.0)),
+        };
+        let down = TouchAction::Down {
+            target: "id:resize:symbol".into(),
+            position: Some(point(px(0.0), px(10.0))),
+        };
+        [
+            TouchPointer::new(pointer, vec![down, to(10.0)]),
+            TouchPointer::new(pointer, vec![to(40.0)]),
+            TouchPointer::new(pointer, vec![to(60.0), last]),
+        ]
+    };
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        WidthsGivenBack,
+    >()));
+    app.wait_for("id:resize:symbol").unwrap();
+
+    for step in resize(1, TouchAction::Up) {
+        app.touch(&[step]).unwrap();
+    }
+    app.wait_for("Width 160 resizes 3").unwrap();
+
+    // A drag the system takes puts back the width it started from.
+    for step in resize(2, TouchAction::Cancel) {
+        app.touch(&[step]).unwrap();
+    }
+    app.settle();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("Width 160 ")),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
 /// A table exposing its `menu_target()` across column changes.
 #[component]
 fn DynamicContextMenuTarget() -> impl IntoElement {
@@ -4431,4 +5341,200 @@ fn a_popup_a_cell_opens_takes_presses_beside_a_view_with_pointer_events_of_its_o
         app.press("id:inside").unwrap();
         app.wait_for("Pressed inside").unwrap();
     }
+}
+
+/// A named table sorted by its first column, both columns sortable.
+#[component]
+fn NamedSort() -> impl IntoElement {
+    let sortable = |key: &str, title: &str| {
+        let mut c = column(key);
+        c.title = Some(title.to_owned().into());
+        c.sortable = true;
+        c
+    };
+    let sort = signal(None::<DataTableSort>);
+    data_table()
+        .accessibility_label("Scores")
+        .h(px(200.0))
+        .columns(vec![sortable("name", "Name"), sortable("score", "Score")])
+        .data(
+            DataTableRows::new(2)
+                .texts("name", ["Ada", "Grace"])
+                .numbers("score", [91.0, 87.0]),
+        )
+        .sort(move || sort.get())
+        .on_sort_change(move |s: &Option<DataTableSort>| sort.set(s.clone()))
+}
+
+/// The label and the value of every node of `role` in the one grid there is,
+/// in tree order.
+fn said(app: &Headless, role: AccessibilityRole) -> Vec<(String, String)> {
+    let grid = app.screen().accessibility(Some("role:grid")).unwrap();
+    let mut rest = vec![grid.expect("the table")];
+    let mut found = Vec::new();
+    while let Some(node) = rest.pop() {
+        if node.role == Some(role) {
+            let value = node.value.clone().unwrap_or_default();
+            found.push((node.label.clone().unwrap_or_default(), value));
+        }
+        rest.extend(node.children.into_iter().rev());
+    }
+    found
+}
+
+/// The hit layer, the table's stop of Tab, is a row group with the table's
+/// name, in the one grid there is (#8659).
+#[test]
+fn the_hit_layer_is_a_row_group_with_the_tables_name() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<NamedSort>()));
+    app.wait_for("Ada").unwrap();
+    assert_eq!(app.screen().count("role:grid[Scores]"), Ok(1));
+    let groups = said(&app, AccessibilityRole::RowGroup);
+    assert_eq!(groups, [("Scores".to_owned(), String::new())]);
+}
+
+/// A sort button says its column and direction; the columns' handles, which
+/// only a pointer drags, say nothing (#8790).
+#[test]
+fn sort_buttons_say_their_column_and_direction_and_handles_nothing() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<NamedSort>()));
+    app.wait_for("Ada").unwrap();
+    app.wait_for("id:resize:name").unwrap();
+    assert!(said(&app, AccessibilityRole::Splitter).is_empty());
+    let titles = said(&app, AccessibilityRole::ColumnHeader);
+    let titles: Vec<_> = titles.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(titles, ["Name", "Score"], "without the button's name");
+    let expected = |direction: &str| {
+        vec![
+            ("Sort by Name".to_owned(), direction.to_owned()),
+            ("Sort by Score".to_owned(), String::new()),
+        ]
+    };
+    assert_eq!(said(&app, AccessibilityRole::Button), expected(""));
+    for direction in ["ascending", "descending"] {
+        app.press("id:sort:name").unwrap();
+        app.wait(std::time::Duration::from_millis(50)).unwrap();
+        assert_eq!(said(&app, AccessibilityRole::Button), expected(direction));
+    }
+    // The next column takes the direction from the first.
+    app.press("id:sort:score").unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    let moved = [("Sort by Name", ""), ("Sort by Score", "ascending")];
+    let moved = moved.map(|(label, value)| (label.to_owned(), value.to_owned()));
+    assert_eq!(said(&app, AccessibilityRole::Button), moved);
+}
+
+#[component]
+fn RangeAutoScrollTable() -> impl IntoElement {
+    let offset = signal(px(0.0));
+    let table = component_ref::<nsh_base::DataTable>();
+    on_key("f8", move |_| {
+        if let Some(api) = table.api::<DataTableApi>() {
+            api.scroll_to_offset(point(px(0.0), px(0.0)), None);
+        }
+    });
+    let names: Vec<String> = (0..80).map(|i| format!("r{i}")).collect();
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .w(px(200.0))
+                .h(px(160.0))
+                .cell_selectable(true)
+                .cell_range_selectable(true)
+                .columns(vec![column("name"), column("value")])
+                .data(
+                    DataTableRows::new(names.len())
+                        .texts("name", names.iter().map(String::as_str))
+                        .texts("value", (0..80).map(|i| format!("v{i}"))),
+                )
+                .on_scroll(move |at: &nsh_base::DataTableEvent| {
+                    if let nsh_base::DataTableEvent::Scroll(at, ..) = at {
+                        offset.set(at.y);
+                    }
+                }),
+        )
+        .child(text(move || format!("ScrollY {:.2}", offset.get().0)))
+}
+
+#[test]
+fn ending_a_range_drag_cancels_its_auto_scroll_interval() {
+    use nsh_testing::DragOptions;
+
+    let mut app = desktop(EngineConfig {
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<RangeAutoScrollTable>())
+    });
+    app.pause_clock().unwrap();
+    app.wait_for("r0").unwrap();
+
+    let scroll_y = |app: &Headless| -> f32 {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find_map(|s| s.strip_prefix("ScrollY "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+
+    let advance_period = |app: &mut Headless| {
+        for _ in 0..4 {
+            app.run_for(Duration::from_millis(4)).unwrap();
+        }
+    };
+
+    // First edge drag: measure one 16 ms auto-scroll period.
+    app.drag_and_hold(
+        "role:rowgroup",
+        point(px(0.0), px(20.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let before_first = scroll_y(&app);
+    advance_period(&mut app);
+    let first_step = scroll_y(&app) - before_first;
+    assert!(
+        first_step > 0.5,
+        "edge drag should auto-scroll: {first_step}"
+    );
+    app.drop_held().unwrap();
+
+    // Repeat two more edge drags at staggered phases; each release must cancel
+    // its 16 ms interval instead of leaving it ticking alongside later drags.
+    for _ in 0..2 {
+        app.press_key("f8").unwrap();
+        app.settle();
+        app.run_for(Duration::from_millis(4)).unwrap();
+        app.drag_and_hold(
+            "role:rowgroup",
+            point(px(0.0), px(20.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        advance_period(&mut app);
+        app.drop_held().unwrap();
+    }
+
+    // Back at the top: a single 16 ms window during a new edge drag must advance
+    // at the same single-interval rate rather than multiple times from leaked
+    // intervals firing at staggered phases.
+    app.press_key("f8").unwrap();
+    app.settle();
+    app.run_for(Duration::from_millis(4)).unwrap();
+    assert_eq!(scroll_y(&app), 0.0);
+    app.drag_and_hold(
+        "role:rowgroup",
+        point(px(0.0), px(20.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let before_later = scroll_y(&app);
+    advance_period(&mut app);
+    let later_step = scroll_y(&app) - before_later;
+    app.drop_held().unwrap();
+    assert!(
+        (later_step - first_step).abs() < 1.0,
+        "leaked intervals compounded auto-scroll step: first={first_step}, later={later_step}"
+    );
 }

@@ -38,6 +38,8 @@ impl<M: TextEngine> Core<M> {
             window_resizing: false,
             drag_resizes: 0,
             resize_settling: false,
+            resized_roots: Vec::new(),
+            resized_anchors: Vec::new(),
             work: WorkCounts::default(),
             phase_clock: PhaseClock::default(),
             pending_text: Vec::new(),
@@ -58,6 +60,7 @@ impl<M: TextEngine> Core<M> {
             // `application.quitMode` before the app runs).
             quit_mode: None,
             default_quit_mode: crate::desktop::QuitMode::Explicit,
+            updater_restart: false,
             main_window_options: None,
             launch_defaults_applied: false,
             launch_window: None,
@@ -92,6 +95,8 @@ impl<M: TextEngine> Core<M> {
             cull_settled_epoch: u64::MAX,
             cull_settled_reclaim_epoch: u64::MAX,
             cull_settled_holders: Vec::new(),
+            cull_witness: Default::default(),
+            tab_beside: Default::default(),
             cull_walking: false,
             columns: rustc_hash::FxHashMap::default(),
             hit_epoch: 0,
@@ -113,6 +118,9 @@ impl<M: TextEngine> Core<M> {
             sticky_views: Vec::new(),
             sticky_nodes: Vec::new(),
             sticky_scrollers: Vec::new(),
+            pinning_scrolls: 0,
+            anchor_paths_epoch: 0,
+            anchor_paths: Default::default(),
             builtin_scrollbars: None,
             scrollbars_pending: Vec::new(),
             watched_inputs: Vec::new(),
@@ -122,6 +130,7 @@ impl<M: TextEngine> Core<M> {
             fitted_pending: Vec::new(),
             font_sized_pending: Vec::new(),
             font_sized_readers: 0,
+            directed: false,
             decorated: Vec::new(),
             sticky_changed: false,
             followers: Vec::new(),
@@ -134,7 +143,7 @@ impl<M: TextEngine> Core<M> {
             shaders: Default::default(),
             detached_shader_refusals: Vec::new(),
             web_unchecked: Default::default(),
-            transition_starts: Vec::new(),
+            transition_values: Vec::new(),
             pictured: Default::default(),
             unlinked_from: Vec::new(),
             roots: Vec::new(),
@@ -183,6 +192,8 @@ impl<M: TextEngine> Core<M> {
             scoped_layout: Vec::new(),
             resized: Vec::new(),
             restructured: Vec::new(),
+            put_back: Vec::new(),
+            put_back_keys: Default::default(),
             env_styled: Default::default(),
             parent_cornered: Default::default(),
             env_scratch: Vec::new(),
@@ -190,6 +201,7 @@ impl<M: TextEngine> Core<M> {
             status_bar_nodes: Vec::new(),
             status_bars_moved: false,
             orientation_pages: Vec::new(),
+            app_orientations: 0,
             orientations_shown: 0,
             pointer_none_classes: 0,
             pointer_pending: Vec::new(),
@@ -216,6 +228,7 @@ impl<M: TextEngine> Core<M> {
             projected_focus: Vec::new(),
             pressed_impulses: Vec::new(),
             passed_hovers: Default::default(),
+            passed_presses: Default::default(),
             fixed_changed: Vec::new(),
             zero_advances: Default::default(),
             waiting_fonts: Vec::new(),
@@ -245,6 +258,8 @@ impl<M: TextEngine> Core<M> {
             resolve_uncached: false,
             class_env: ClassEnvironment::default(),
             appearance: crate::platform::Appearance::System,
+            window_schemes: rustc_hash::FxHashMap::default(),
+            taken_out_schemes: rustc_hash::FxHashMap::default(),
             system_dark: false,
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
@@ -255,6 +270,7 @@ impl<M: TextEngine> Core<M> {
             audio_players: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             temp_session: None,
+            left_too: None,
         }
     }
 
@@ -262,9 +278,13 @@ impl<M: TextEngine> Core<M> {
     /// a large title (status bar excluded).
     pub fn set_header_heights(&mut self, normal: Points, large: Points) {
         self.header_heights_source.get_mut().take();
+        let native = self.native_header();
         if self.header_heights.replace((normal, large)) != (normal, large) {
             // Whether a screen's header slot is a root view of its own.
             self.nodes.invalidate_pages();
+            if self.native_header() != native {
+                self.forget_anchor_paths();
+            }
             self.needs_layout = true;
         }
     }
@@ -386,6 +406,9 @@ impl<M: TextEngine> Core<M> {
         if let Some(root) = self.nodes[key as usize].root.as_mut()
             && (root.reported != Some(size) || root.insets != insets)
         {
+            if root.reported.is_some() && !self.resized_roots.contains(&key) {
+                self.resized_roots.push(key);
+            }
             root.reported = Some(size);
             root.insets = insets;
             self.needs_layout = true;
@@ -396,6 +419,10 @@ impl<M: TextEngine> Core<M> {
     /// the header it shows (`None`: estimate it from the bar's height and
     /// the safe area). Used for screens that lay their content out below
     /// the header (not large titles or transparent headers).
+    ///
+    /// `height` is in the platform's points, unlike the other sizes the core
+    /// is given: the header does not grow with the UI scale, and a platform
+    /// reports it only when it changes ([`Core::set_ui_scale`]).
     pub fn set_screen_header(&mut self, id: NodeId, height: Option<Points>) {
         let Ok(key) = self.key(id) else { return };
         let height = height.map(|h| h.0).filter(|h| h.is_finite() && *h >= 0.0);

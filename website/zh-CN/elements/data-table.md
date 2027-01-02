@@ -173,7 +173,7 @@ const page = signal({ start: 0, rows: load(0) });
 
 行从数据中的 0 开始计数，列是它在 `columns` 中的索引，不受用户移动后顺序的影响。`onSelectionChange` 报告用户的选择（没有选择时为 `null`）。`selection` 属性由应用设置选择，从某个选择变为 `null` 会清除选择；始终不设置时由表格自己保存。`onDoublePress` 报告一行、一个单元格或一个标题被连按两次，`onContextMenu` 报告次要按下或长按，并给出应用打开 [`Menu`](./menu.md) 的位置。两者都指出指针下的单元格（`row` 和 `column`）、行号（只有 `row`）或标题（只有 `column`）。在下一次按下之前，请求菜单的单元格带有 `cellActive` 部件；单元格不可选时，则是它所在的行带有 `rowActive` 部件。
 
-屏幕阅读器得到一个网格（名称来自 `accessibilityLabel`），其表头和表体中的每一行都包含自己的分组标签、列标题和单元格；被选中的会读出为已选中。
+屏幕阅读器得到一个网格（名称来自 `accessibilityLabel`），其表头和表体中的每一行都包含自己的分组标签、列标题和单元格；被选中的会读出为已选中。表格的 Tab 停靠点也会读出表格的名称。排序按钮的名称是 `Sort by` 加所在列的标题，已排序时值为 `ascending` 或 `descending`。调整列宽的手柄只能用指针拖动，屏幕阅读器会跳过它们。
 
 ### 拖选单元格区域
 
@@ -181,7 +181,7 @@ const page = signal({ start: 0, rows: load(0) });
 
 `onSelectionChange` 和表格引用的 `selection()` 都会返回 `{ row, column, range: { start, end, active? } }`。区域包含起点和终点，每个坐标包含零起始的行索引和列定义索引，区间内的列按屏幕上的顺序计算，包含夹在中间的 `selectable: false` 列。鼠标框选的起点和终点都在可选列上。`active` 缺省时使用 `start`，外层的 `row` 和 `column` 指向活动单元格。应用也可以通过 `selection` 或 `select()` 设置该区域。方向键从活动单元格移动。
 
-复制快捷键和 `copy()` 从选区顶部开始，最多复制前 100,000 行。每行都按显示顺序复制选中的全部列。单元格以制表符分隔，行以换行分隔。选中多个单元格时，包含制表符、换行或引号的文本加引号，便于粘贴到电子表格。复制使用表格收到的 `data`，包括视口以外的单元格。缺少的值留空。
+复制快捷键和 `copy()` 从选区顶部开始，最多复制前 100,000 行。每行都按显示顺序复制选中的全部列。单元格以制表符分隔，行以换行分隔。选中多个单元格时，包含制表符、换行或引号的文本加引号，便于粘贴到电子表格，同时在不超过 10,000 个单元格且 HTML 不超过 1 MiB 时附带一份 HTML `<table>`，让富文本编辑器和电子表格保留行列结构、空白和多行换行（换行使用 `mso-data-placement:same-cell` 以保持在 Excel 的同一单元格内）。超出上限的选区、单个单元格、整行、整列以及终端中只复制纯文本；GPUI 仅保留纯文本。复制使用表格收到的 `data`，包括视口以外的单元格。缺少的值留空。
 
 用 `selectionFill` 和 `selectionOutline` 设置选区样式。表格自动为选区内的行号应用 `rowHeaderHighlighted`，为列标题应用 `headerCellSelected`。
 
@@ -189,7 +189,7 @@ const page = signal({ start: 0, rows: load(0) });
 
 ## 键盘
 
-按下表格，或用 Tab 移到表格上（macOS、Web），会让它获得键盘，直到再次按下别处、焦点移走或调用 `blur()`；应用可以用 `focus()` 让它获得键盘。整张表格是 Tab 的一个停靠点：可以选择单元格时，Tab 在单元格之间移动，过了最后一格就离开表格（Shift+Tab 在第一格之前离开）；否则 Tab 直接移出表格。Escape 交出键盘和焦点。列的调整宽度手柄只接受指针，在终端里也是如此；在终端里，指针移到手柄上时它才显示分隔线，标题的排序用一个字符表示（`▲`、`▼`，未排序时为 `↕`）。
+按下表格，或用 Tab 移到表格上（macOS、Web），会让它获得键盘，直到焦点移走或调用 `blur()`；应用可以用 `focus()` 让它获得键盘。整张表格是 Tab 的一个停靠点：可以选择单元格时，Tab 在单元格之间移动，过了最后一格就离开表格（Shift+Tab 在第一格之前离开）；否则 Tab 直接移出表格。Escape 交出键盘和焦点。列的调整宽度手柄只接受指针，在终端里也是如此；在终端里，指针移到手柄上时它才显示分隔线，标题的排序用一个字符表示（`▲`、`▼`，未排序时为 `↕`）。
 
 | 按键 | 作用 |
 |---|---|
@@ -339,7 +339,7 @@ const columns: DataTableColumn[] = [
 
 原生文本单元格把连续的换行符显示为一个空格，包括 Unicode 行分隔符和段落分隔符。`autoFit` 和 `fitColumn` 按显示的单行文字测量列宽。`copy`、`dump` 和 `renderCell` 保留原文。
 
-当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（单元格原文）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
+当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（单元格原文）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。视图自身保存的内容（`Input` 中输入的文字、焦点）属于所在的行，这一行离开视野几行之后就会丢弃；需要保留的内容按 `row` 存进应用自己的数据。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
 
 ```tsx
 const status: DataTableColumn = {
@@ -357,9 +357,63 @@ const status: DataTableColumn = {
 
 列自己的 `renderCell` 只绘制这一列；其他列保留原生文本、对齐、字体和正负号样式，也不调用 JavaScript。表格的 `renderCell` 绘制所有没有自己 `renderCell` 的列。Rust 中设置 `column.render_cell = Some(Renderer::new(|cell: &DataTableCell| ...))`。`autoFit`、复制和 `dump()` 使用单元格原文，不使用渲染出的内容。
 
-单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。这类视图只收到 `onPress`，不显示悬停和按下状态的样式。
+单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。指针按在它上面时，它的 `active:` 类和其中的 `group-active:` 类生效；滚动或拖选接管指针时，按下样式随即取消。
 
-`fontFamily` 和 `fontSize`（默认 `14`）设置单元格的字体，表格也用它来测量文字以适配列宽。
+[滚动视图](./scroll.md#缩放)缩放表格后，按钮在屏幕上显示的位置响应按下和悬停。放大到 2 倍时，在距按钮左边缘 10 点处按下，得到的 `position.x` 为 5。`pagePosition` 仍以根视图的坐标为准。
+
+`fontFamily` 和 `fontSize`（默认 `14`）设置单元格的字体，表格也用它来测量文字以适配列宽。列的 `cellClass`、`positiveClass`、`negativeClass` 和 `cellClasses` 改变文字样式时（例如 `tabular-nums`、`font-bold`），按改变后的样式测量；这些类的内边距用 `fitPadding` 补上。
+
+<a id="a-menu-for-each-row"></a>
+
+### 每一行的菜单
+
+用 `onContextMenu` 为指针下的那一行打开 [`Menu`](./menu.md)。`Menu` 在触发元素旁边打开，所以把它放进一个一点大小的视图，再把这个视图放到事件发生的位置。`x` 和 `y` 是根视图中的坐标，`fixed` 也按根视图定位：
+
+```tsx
+import { signal, Text, View } from "nsh";
+import { DataTable, type DataTableContextMenu, type DataTableRef, Menu, MenuItem } from "nsh/base";
+
+function People() {
+  let table: DataTableRef | undefined;
+  const people = signal([{ name: "Ada" }, { name: "Grace" }]);
+  const at = signal<DataTableContextMenu>({ x: 0, y: 0 });
+  const open = signal(false);
+  return (
+    <View class="flex-1">
+      <DataTable
+        ref={(ref) => { table = ref; }}
+        class="flex-1"
+        columns={[{ key: "name", title: "Name", width: 160 }]}
+        data={people()}
+        onContextMenu={(event) => {
+          if (typeof event.row !== "number") return;
+          at.set(event);
+          open.set(true);
+        }}
+      />
+      <View class="fixed size-px" style={{ left: at().x, top: at().y }}>
+        <Menu
+          open={open()}
+          onOpenChange={(event) => {
+            open.set(event.open);
+            if (!event.open) table?.clearMenuTarget();
+          }}
+          trigger={<View class="size-px" />}
+          popupClass="rounded-lg bg-white p-1 shadow-lg"
+        >
+          <MenuItem class="px-3 py-1" onSelect={() => people.set(people().filter((_, row) => row !== at().row))}>
+            <Text>Remove</Text>
+          </MenuItem>
+        </Menu>
+      </View>
+    </View>
+  );
+}
+```
+
+菜单关闭时，`clearMenuTarget()` 清除那一行的标记。标题没有 `row`，这个例子会忽略它。
+
+用 `ContextMenu` 包住表格不会打开菜单，因为表格自己处理次要按下。
 
 <a id="the-ref"></a>
 
@@ -380,7 +434,7 @@ const status: DataTableColumn = {
 | `setColumnWidth(key, width)` | 在限制范围内设置列宽。 |
 | `fitColumn(key)` | 把列设为其最宽文字和标题所需的宽度，范围是视野中的行及其周围最多一千行。返回宽度。 |
 | `dump(start?, end?)` | 给定行（默认全部已持有的行）和标题的文字，与显示一致：`{ headers, rows }`，用于导出。 |
-| `copy()` | 把选中内容的文字放到剪贴板，列以制表符分隔，行以换行分隔。 |
+| `copy()` | 把选中内容的文字放到剪贴板，列以制表符分隔，行以换行分隔；多单元格选区同时附带 HTML `<table>`。 |
 | `focus()`、`blur()` | 让表格获得或交出键盘。 |
 | `menuTarget()`、`clearMenuTarget()` | 上一次请求上下文菜单的位置（`{ row?, column? }`，由 `cellActive` / `rowActive` 标记），以及在应用的菜单关闭时清除该标记。 |
 

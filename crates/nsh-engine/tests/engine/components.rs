@@ -4,14 +4,16 @@
 //! status bar of pages and dialogs and the environment (`env()` paddings
 //! and margins of the safe area and the keyboard).
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use crossbeam_channel::Receiver;
 use nsh_core::{
     ApproxTextEngine, Command, EventKind, EventPayload, KeyboardAppearance, KeyboardType,
-    MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size, StatusBarStyle, geometry::px,
+    MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size, StatusBarStyle,
+    geometry::px,
+    keymap::{KeyMatch, Keymap, Keystroke},
 };
-use nsh_engine::{Bundle, Edges, Engine, EngineConfig, Environment};
+use nsh_engine::{Edges, Engine, EngineConfig, Environment};
 
 use crate::ChannelSink;
 
@@ -69,7 +71,7 @@ pub(crate) fn app_config(
         .flat_map(nsh_core::element::Registry::sets)
         .map(Into::into)
         .collect();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -81,7 +83,7 @@ pub(crate) fn app_config(
     EngineConfig {
         // SAFETY: compiled just now by this runtime.
         app: nsh_engine::App::Js({
-            let app = unsafe { Bundle::bytecode(bytecode) }
+            let app = unsafe { crate::vm::bytecode(bytecode) }
                 .with_capabilities_json(capabilities)
                 .unwrap();
             // Stacks and warnings name the app's lines, as in `nsh dev`.
@@ -124,6 +126,60 @@ fn text_ids(batch: &MountBatch, wanted: &str) -> Option<u32> {
         MountItem::Text { id, text, .. } if text.text == wanted => Some(*id),
         _ => None,
     })
+}
+
+/// Two timers of one turn: the row goes to the other group, and back.
+const THERE_AND_BACK: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Group } from "test/ui";
+
+const away = signal(false);
+const back = signal(false);
+setTimeout(() => away.set(true), 30);
+setTimeout(() => {
+  away.set(false);
+  back.set(true);
+}, 30);
+
+function App() {
+  // Made once: the same view in either group.
+  const row = <Text>row</Text>;
+  return (
+    <View>
+      <Group>
+        <If when={!away()}>{row}</If>
+        <Text>first</Text>
+      </Group>
+      <Group>
+        <If when={away()}>{row}</If>
+        <Text>second</Text>
+      </Group>
+      <Text>{back() ? "back" : "there"}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// Each row of a `Group` is in a view of its own, which stays with its row:
+/// the row that left and came back between two commits is still in it.
+#[test]
+fn a_row_put_back_before_the_next_commit_stays() {
+    let (_engine, rx) = start(THERE_AND_BACK);
+    let (mut row, mut placed, mut back) = (None, false, false);
+    while !back {
+        let batch = rx.recv_timeout(Duration::from_secs(5)).expect("a frame");
+        row = row.or_else(|| text_ids(&batch, "row"));
+        back = text_ids(&batch, "back").is_some();
+        for item in &batch.items {
+            match item {
+                MountItem::Insert { child, .. } if Some(*child) == row => placed = true,
+                MountItem::Remove { id } if Some(*id) == row => placed = false,
+                _ => {}
+            }
+        }
+    }
+    assert!(row.is_some() && placed, "the row is in no view");
 }
 
 const INSET: &str = r#"import { mount, signal, Text } from "nsh";
@@ -185,6 +241,33 @@ fn rows_know_whether_they_are_last() {
         corners(&next, d).map(rounded),
         Some(vec![false, false, true, true])
     );
+}
+
+#[test]
+fn a_tabs_handler_that_comes_after_it_is_mounted_is_called() {
+    let (engine, rx) = start(LATE_HANDLER);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    assert!(text_ids(&first, "downs 0").is_some());
+    let listens = |kind| {
+        first.items.iter().find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(kind) => {
+                Some((*id, events.contains(EventKind::PressUp)))
+            }
+            _ => None,
+        })
+    };
+    let (tab, hears_up) = listens(EventKind::PressDown).expect("the tab");
+    assert!(!hears_up, "it has no handler of a press going up");
+    let (follow, _) = listens(EventKind::LongPress).expect("the switch");
+    let control = engine.control();
+    // No function yet: nothing to call.
+    control.dispatch_event(tab, EventKind::PressDown, EventPayload::None);
+    control.dispatch_event(follow, EventKind::LongPress, EventPayload::None);
+    control.dispatch_event(tab, EventKind::PressDown, EventPayload::None);
+    let next = rx.recv_timeout(Duration::from_secs(5)).expect("the count");
+    assert!(text_ids(&next, "downs 1").is_some(), "{:?}", next.items);
 }
 
 #[test]
@@ -307,7 +390,7 @@ import { Editor, type EditorRef } from "nsh/base";
 const shown = signal("waiting");
 const value = signal("old");
 let editor!: EditorRef;
-const describe = (ranges) => ranges.map(({ startLine, endLine }) => startLine + "-" + endLine).join(" ");
+const describe = (ranges: any[]) => ranges.map(({ startLine, endLine }) => startLine + "-" + endLine).join(" ");
 mount(() => (
   <View>
     <Editor ref={editor} value={value()} />
@@ -997,7 +1080,9 @@ fn a_rust_text_field_clears_after_typing_on((engine, rx): (Engine, Receiver<Moun
     control.dispatch_event(clear, EventKind::Press, EventPayload::None);
     let after = until(&rx, |b| shows(b, "name "));
     let value = after.iter().flat_map(|b| &b.items).find_map(|i| match i {
-        MountItem::InputValue { id, text, count } if *id == input => Some((text.clone(), *count)),
+        MountItem::InputValue { id, text, count } if *id == input => {
+            Some((text.clone(), *count & 0xff_ffff))
+        }
         _ => None,
     });
     assert_eq!(value, Some((String::new(), 2)));
@@ -1262,14 +1347,13 @@ fn calls_of_a_components_methods() {
         }
     }
     assert!(shown.contains(&"42".to_owned()), "{shown:?}");
-    // A wrong argument's error names the component.
-    assert!(
-        shown.contains(
-            &"got 42 | TypeError: Stepper.setValue: `value`: expected a number, got \"x\""
-                .to_owned()
-        ),
-        "{shown:?}"
-    );
+    // A wrong argument's error names the component (nshs's the types, as
+    // the call is checked before it).
+    let wrong = match crate::vm::nshs() {
+        true => "got 42 | TypeError: cannot convert a string to `number`",
+        false => "got 42 | TypeError: Stepper.setValue: `value`: expected a number, got \"x\"",
+    };
+    assert!(shown.iter().any(|s| s == wrong), "{shown:?}");
 }
 
 const ALERT: &str = r#"import { mount, signal, Text } from "nsh";
@@ -1427,7 +1511,7 @@ import { platform } from "nsh";
 import { Image } from "nsh";
 
 const shown = signal("waiting");
-let note: unknown;
+let note: any;
 setTimeout(async () => {
   setAccessibilityFocus(note);
   const size = await Image.getSize("https://example.com/a.png");
@@ -2302,7 +2386,7 @@ setTimeout(async () => {
     limit: 2,
     filters: [{ name: "Documents", extensions: [".PDF", "*.md"] }],
   });
-  const [{ file }] = files;
+  const file = files[0].file!;
   const text = await file.text();
   const url = URL.createObjectURL(file);
   shown.set(
@@ -2412,7 +2496,7 @@ import { readdir, readFile, writeFile } from "fs/promises";
 const shown = signal("");
 setTimeout(async () => {
   const out: string[] = [];
-  const before = await readdir(globalThis.FOLDER).then(() => "read", (e) => e.code);
+  const before = await readdir(FOLDER).then(() => "read", (e) => e.code);
   out.push(`before:${before}`);
   const cancelled = await FileDialog.openFolder();
   out.push(`cancelled:${cancelled}`);
@@ -2471,10 +2555,7 @@ fn file_dialog_grants_picked_and_saved_paths() {
     std::fs::write(&note_a, "alpha").unwrap();
     std::fs::write(&note_b, "beta").unwrap();
     let save_target = save_dir.join("Export.md");
-    let app = FILE_DIALOG_APP.replace(
-        "globalThis.FOLDER",
-        &format!("{:?}", big.display().to_string()),
-    );
+    let app = FILE_DIALOG_APP.replace("FOLDER", &format!("{:?}", big.display().to_string()));
     let (engine, rx) = start_with(
         &app,
         Environment {
@@ -2734,7 +2815,7 @@ mount(() => (
       multiline
       style={{ placeholderColor: "#00ff00", selectionColor: "#0000ff" }}
     />
-    <Input class="placeholder:text-white selection:bg-black" />
+    <Input class="placeholder:text-white selection:bg-black" keyboardType="ascii-capable" />
     <Text style={{ userSelect: "text", selectionColor: "#ff0000" }}>Pick me</Text>
   </>
 ));
@@ -2766,7 +2847,7 @@ fn inputs_and_selectable_text_carry_their_traits() {
                 KeyboardType::NumbersAndPunctuation,
                 KeyboardAppearance::Default
             ),
-            (KeyboardType::Default, KeyboardAppearance::Default),
+            (KeyboardType::AsciiCapable, KeyboardAppearance::Default),
         ]
     );
     let c = &inputs[1];
@@ -2809,7 +2890,7 @@ mount(() => (
       </Group>
     )}
   >
-    {(row) => <Text>{row().label}</Text>}
+    {(row: () => any) => <Text>{row().label}</Text>}
   </ListView>
 ));
 "#;
@@ -2851,6 +2932,21 @@ fn components_place_the_apps_children_and_rows() {
     assert!(!top_border(row0) && top_border(row1));
     assert!(text_ids(&first, "Row 99").is_none());
 }
+
+/// A handler that is `undefined` as the tab is made, and a function later.
+const LATE_HANDLER: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Tab } from "nsh/base";
+
+const downs = signal(0);
+const follow = signal(false);
+mount(() => (
+  <View>
+    <Tab onPressDown={follow() ? () => downs.update((n) => n + 1) : undefined} />
+    <View onLongPress={() => follow.set(true)} />
+    <Text>{`downs ${downs()}`}</Text>
+  </View>
+));
+"#;
 
 const STEPPER: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { Stepper } from "test/ui";
@@ -3017,6 +3113,228 @@ fn the_page_shown_decides_the_orientations() {
             .filter_map(orientation)
             .collect();
         assert_eq!(sent, [expected]);
+    }
+}
+
+const APP_ORIENTATIONS: &str = r#"
+import { cleanup, mount, signal, View } from "nsh";
+import { createNavStack, NavPage, NavStack } from "nsh/base";
+import { setSupportedOrientations } from "nsh/mobile";
+
+const playing = signal(true);
+
+/// Holds landscape-right while it is there.
+function Player() {
+  setSupportedOrientations(["landscape-right"]);
+  cleanup(() => setSupportedOrientations([]));
+  return <View />;
+}
+
+const stack = createNavStack<"home" | "viewer">(["home"]);
+const steps = [
+  () => playing.set(false),
+  () => setSupportedOrientations(["landscape"]),
+  () => stack.push("viewer"),
+  () => {
+    // Under a page that decides: kept for when the page goes.
+    setSupportedOrientations(["portrait", "landscape-left"]);
+    // What is no list of orientations throws and changes nothing.
+    for (const wrong of [["sideways"], ["landscape", "sideways"], [1], [["landscape"]], "landscape", undefined]) {
+      let refused = false;
+      try {
+        setSupportedOrientations(wrong as never);
+      } catch (e) {
+        refused = e instanceof TypeError;
+      }
+      if (!refused) throw new Error(`accepted ${wrong}`);
+    }
+    stack.pop();
+  },
+  () => setSupportedOrientations([]),
+];
+let step = 0;
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View onPress={() => steps[step++]()} />
+    <If when={playing()}>
+      <Player />
+    </If>
+    <NavStack state={stack} style={{ flex: 1 }}>
+      {(route) => (
+        <NavPage ios={{ supportedOrientations: route === "viewer" ? ["portrait"] : undefined }}>
+          <View />
+        </NavPage>
+      )}
+    </NavStack>
+  </View>
+));
+"#;
+
+/// `setSupportedOrientations` decides while no page shown sets its own, is
+/// kept under one that does, and `[]` gives back the app's.
+#[test]
+fn the_app_decides_the_orientations_under_the_pages() {
+    use nsh_core::{ModalConfig as M, platform::Os};
+
+    let (engine, rx) = start_in(
+        APP_ORIENTATIONS,
+        Environment {
+            os: Os::Ios,
+            ..Environment::default()
+        },
+    );
+    let orientation = |item: &MountItem| match item {
+        MountItem::Command {
+            id: ROOT_ID,
+            command: Command::Orientations(bits),
+        } => Some(*bits),
+        _ => None,
+    };
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let next = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the step trigger");
+    // Set while the app mounts, given back by the component's cleanup.
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .filter_map(orientation)
+            .collect::<Vec<_>>(),
+        [M::LANDSCAPE_RIGHT]
+    );
+    let landscape = M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT;
+    for expected in [
+        0,
+        landscape,
+        M::PORTRAIT,
+        M::PORTRAIT | M::LANDSCAPE_LEFT,
+        0,
+    ] {
+        engine
+            .control()
+            .dispatch_event(next, EventKind::Press, EventPayload::None);
+        let batches = until(&rx, |batch| {
+            batch.items.iter().any(|item| orientation(item).is_some())
+        });
+        let sent: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(orientation)
+            .collect();
+        assert_eq!(sent, [expected]);
+    }
+}
+
+const SYSTEM_BARS: &str = r##"import { mount, signal, View } from "nsh";
+import { Dialog, NavPage, NavStack, createNavStack } from "nsh/base";
+
+type Route = { name: string };
+const nav = createNavStack<Route>([{ name: "home" }]);
+const playing = signal(true);
+const dialog = signal<"closed" | "plain" | "bars">("closed");
+const steps = [
+  () => nav.push({ name: "player" }),
+  () => dialog.set("plain"),
+  () => dialog.set("bars"),
+  () => dialog.set("closed"),
+  // As a player does at the end: the bars back and a dialog, in one turn.
+  () => {
+    playing.set(false);
+    dialog.set("plain");
+  },
+  () => {
+    dialog.set("closed");
+    playing.set(true);
+  },
+  () => nav.pop(),
+];
+let step = 0;
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View onPress={() => steps[step++]()} />
+    <NavStack state={nav} style={{ flex: 1 }}>
+      {(route) => (
+        <NavPage title={route.name} systemBarsHidden={route.name === "player" ? playing() : undefined}>
+          <View />
+        </NavPage>
+      )}
+    </NavStack>
+    <Dialog open={dialog() !== "closed"} systemBarsHidden={dialog() === "bars" ? false : undefined}>
+      <View />
+    </Dialog>
+  </View>
+));
+"##;
+
+/// `systemBarsHidden` hides every bar while its page or dialog is up: a
+/// dialog that does not set it keeps them hidden, one that sets `false`
+/// shows them, and they come back with the page that hid them.
+#[test]
+fn a_page_that_fills_the_screen_hides_the_system_bars() {
+    let (engine, rx) = start(SYSTEM_BARS);
+    let bars = |item: &MountItem| match item {
+        MountItem::Command {
+            id: ROOT_ID,
+            command: Command::StatusBar(config),
+        } => Some((config.hidden, config.full_screen)),
+        _ => None,
+    };
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let trigger = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the trigger");
+    for (what, expected) in [
+        ("the player page", Some((true, true))),
+        ("a dialog that does not say", None),
+        ("a dialog that shows them", Some((false, false))),
+        ("that dialog closed", Some((true, true))),
+        (
+            "the page shows them as a dialog opens",
+            Some((false, false)),
+        ),
+        ("the page hides them again", Some((true, true))),
+        ("the page popped", Some((false, false))),
+    ] {
+        engine
+            .control()
+            .dispatch_event(trigger, EventKind::Press, EventPayload::None);
+        let sent: Vec<_> = match expected {
+            Some(_) => until(&rx, |batch| {
+                batch.items.iter().any(|item| bars(item).is_some())
+            })
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(bars)
+            .collect(),
+            None => {
+                let end = std::time::Instant::now() + Duration::from_millis(300);
+                let mut sent = Vec::new();
+                while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
+                    if let Ok(batch) = rx.recv_timeout(left) {
+                        sent.extend(batch.items.iter().filter_map(bars));
+                    }
+                }
+                sent
+            }
+        };
+        assert_eq!(sent, expected.into_iter().collect::<Vec<_>>(), "{what}");
     }
 }
 
@@ -3355,7 +3673,7 @@ Menu.setApplicationMenu([
 
 let wrong = "accepted";
 try {
-  Menu.setApplicationMenu([{ label: "File", submenu: [{ label: "Bad", icon: 12 }] }]);
+  Menu.setApplicationMenu([{ label: "File", submenu: [{ label: "Bad", icon: 12 as never }] }]);
 } catch (e) {
   wrong = e.message;
 }
@@ -3366,7 +3684,7 @@ mount(() => <Window id="main"><Text>{wrong}</Text></Window>);
 const MENU_CYCLES: &str = r#"import { mount, Text } from "nsh";
 import { Menu, Tray, Window } from "nsh/desktop";
 
-function attempt(items: unknown, set = (items: unknown) => Menu.setApplicationMenu(items as never)) {
+function attempt(items: unknown, set: (items: unknown) => void = (items: unknown) => Menu.setApplicationMenu(items as never)) {
   try {
     set(items);
     return "accepted";
@@ -3388,7 +3706,7 @@ const results = [
   `own:${attempt(own)}`,
   `wide:${attempt(wide)}`,
   `fine:${attempt([{ label: "File", submenu: [{ label: "Open", submenu: [{ label: "Recent" }] }] }])}`,
-  `tray:${attempt(new Array(2 ** 20 + 1).fill({ text: "a" }), (title) => Tray.set({ title } as never))}`,
+  `tray:${attempt(new Array(2 ** 20 + 1).fill({ text: "a" }), (title: unknown) => Tray.set({ title } as never))}`,
 ];
 mount(() => <Window id="main"><Text>{results.join(" ")}</Text></Window>);
 "#;
@@ -3401,8 +3719,13 @@ mount(() => <Window id="main"><Text>{results.join(" ")}</Text></Window>);
 /// tray's title read: one of more than 2^20 runs is refused.
 #[test]
 fn menus_too_long_or_nested_in_themselves_are_refused() {
+    // (An array of nshs's has every element it is long.)
+    let app = match crate::vm::nshs() {
+        true => MENU_CYCLES.replace("2 ** 32 - 1", "2 ** 21"),
+        false => MENU_CYCLES.to_owned(),
+    };
     let (_engine, rx) = start_in(
-        MENU_CYCLES,
+        &app,
         Environment {
             os: nsh_engine::Os::MacOs,
             ..Environment::default()
@@ -3436,6 +3759,11 @@ fn menu_icons_reach_the_platform_as_image_sources() {
             ..Environment::default()
         },
     );
+    // (nshs checks the value where the app says it is a string.)
+    let wrong = match crate::vm::nshs() {
+        true => "cannot convert a number to `string | undefined | ImageAsset`",
+        false => "nsh/desktop: an item's `icon` is a URL or an imported image",
+    };
     let mut menu = None;
     let batches = until(&rx, |batch| {
         for item in &batch.items {
@@ -3453,13 +3781,7 @@ fn menu_icons_reach_the_platform_as_image_sources() {
             "nsh/desktop: an item's `icon` is a URL or an imported image",
         )
     });
-    assert!(
-        batches.iter().any(|b| shows(
-            b,
-            "nsh/desktop: an item's `icon` is a URL or an imported image"
-        )),
-        "{batches:?}"
-    );
+    assert!(batches.iter().any(|b| shows(b, wrong)), "{batches:?}");
     let menu = menu.expect("the menu");
     let [MenuItem::Submenu { icon, items, .. }] = &*menu else {
         panic!("a submenu: {menu:?}");
@@ -3514,7 +3836,7 @@ fn menu_icons_reach_the_platform_as_image_sources() {
 
 /// `Menu.setApplicationMenu` reaches the platform as items with ids and
 /// shortcuts (a role's by default), and the platform's `onMenu` calls the
-/// chosen item's function; mobile platforms get nothing.
+/// chosen item's function; Android gets nothing.
 #[test]
 fn menus_reach_the_platform_and_call_back() {
     use nsh_core::desktop::{DesktopCommand, Key, MenuAction, MenuItem, MenuRole, Shortcut};
@@ -3582,6 +3904,7 @@ fn menus_reach_the_platform_and_call_back() {
             ],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         }]
     );
@@ -3617,8 +3940,14 @@ fn menus_reach_the_platform_and_call_back() {
             .any(|b| shows(b, "copied closed"))
     );
 
-    // On a phone, nothing is sent.
-    let (_engine, rx) = start(MENU);
+    // On Android, nothing is sent.
+    let (_engine, rx) = start_in(
+        MENU,
+        Environment {
+            os: nsh_engine::Os::Android,
+            ..Environment::default()
+        },
+    );
     let batches = settle(&rx);
     assert!(!batches.iter().flat_map(|b| &b.items).any(|i| matches!(
         i,
@@ -3729,21 +4058,21 @@ fn dock_menu_reaches_macos_and_calls_back() {
 const TRAY: &str = r#"import { mount, signal, Text } from "nsh";
 import { Tray, Window } from "nsh/desktop";
 
-const log = signal([]);
-const add = (entry) => log.set([...log(), entry]);
-const where = ({ bounds }) =>
+const log = signal<string[]>([]);
+const add = (entry: string) => log.set([...log(), entry]);
+const where = ({ bounds }: { bounds?: any }) =>
   bounds === null ? "null" : `${bounds.origin.x},${bounds.origin.y} ${bounds.size.width}x${bounds.size.height}`;
 Tray.set({
   menu: [{ label: "Loading" }],
-  onMenuOpen: (...args) => {
+  onMenuOpen: (...args: any[]) => {
     if (args.length !== 0) throw new Error("expected no arguments");
     Tray.set(mail);
   },
 });
 const mail = {
   tooltip: "Mail",
-  menu: [{ label: "Open", onSelect: (...args) => add(`open ${args.length}`) }],
-  onClick: (event) => {
+  menu: [{ label: "Open", onSelect: (...args: any[]) => add(`open ${args.length}`) }],
+  onClick: (event: any) => {
     add(where(event));
     // Set again from its own click, with a click that takes no event.
     if (event.bounds === null) {
@@ -3865,11 +4194,11 @@ fn tray_clicks_report_the_icons_bounds() {
 const TRAY_TITLE: &str = r##"import { mount, signal, Text } from "nsh";
 import { Tray, Window } from "nsh/desktop";
 
-const log = signal([]);
+const log = signal<string[]>([]);
 Tray.set({ tooltip: "Quotes", title: [{ text: "AAPL " }, { text: "228.00 +1.33%", color: "#d92d20" }], titlePlacement: "left", onClick: () => log.set([...log(), "click"]) });
 
-const errors = [];
-for (const title of ["AAPL", [{ color: "#d92d20" }], [{ text: 228 }], [{ text: "AAPL", color: "not a color" }]]) {
+const errors: boolean[] = [];
+for (const title of ["AAPL", [{ color: "#d92d20" }], [{ text: 228 }], [{ text: "AAPL", color: "not a color" }]] as any[]) {
   try {
     Tray.set({ title, onClick: () => log.set([...log(), "wrong click"]) });
   } catch (e) {
@@ -3877,7 +4206,7 @@ for (const title of ["AAPL", [{ color: "#d92d20" }], [{ text: 228 }], [{ text: "
   }
 }
 try {
-  Tray.set({ title: [{ text: "AAPL" }], titlePlacement: "top", onClick: () => log.set([...log(), "wrong click"]) });
+  Tray.set({ title: [{ text: "AAPL" }], titlePlacement: "top" as any, onClick: () => log.set([...log(), "wrong click"]) });
 } catch (e) {
   errors.push(e instanceof TypeError);
 }
@@ -4707,6 +5036,11 @@ function App() { const steps = ["mixed", "partial", "empty"] as const; const idx
   return <View><View role="button" testID="projects" onPress={() => idx.set(idx() + 1)} accessibilityControls={controls() as readonly ViewRef[]}><Text>{steps[idx()]}</Text></View><View testID="design" ref={design}/><View testID="docs" ref={docs}/></View>; }
 mount(App);"#.into(), vec![("partial", &["docs"][..]), ("empty", &[])]),
     ];
+    // (nshs checks the app's claim that the last one's are view refs, and
+    // throws there.)
+    let cases = cases
+        .into_iter()
+        .take(if crate::vm::nshs() { 2 } else { 3 });
     for (src, steps) in cases {
         let (engine, rx) = start(&src);
         let mut batches = vec![
@@ -4741,7 +5075,7 @@ function App() {
       <View
         role="button"
         testID="ctrl"
-        accessibilityControls={[panel]}
+        accessibilityControls={[panel as any]}
         onPress={() => pinned.set(false)}
       >
         <Text>{pinned() ? "Pinned" : "Moved"}</Text>
@@ -6177,6 +6511,107 @@ function App() {
 
 mount(App);
 "##;
+
+const REVEALED_ROWS: &str = r##"import { mount, signal, View, type ViewRef } from "nsh";
+import { Collapsible } from "nsh/base";
+
+const open = signal(true);
+const rows = signal(["a", "b"]);
+const content = (
+  <View testID="content">
+    <Each of={rows()} key={(row) => row}>
+      {(row) => <View testID={row()} style={{ height: 20 }} />}
+    </Each>
+  </View>
+);
+let region: ViewRef | undefined;
+const toggle = () => { TOGGLE };
+mount(() => (
+  <View>
+    <View testID="toggle" onPress={toggle} />
+    <View testID="prepend" onPress={() => rows.set(["new", ...rows()])} />
+    REGION
+    <View testID="after" style={{ height: 20 }} />
+  </View>
+));
+"##;
+
+/// #8703, from TSX: rows that moved while a region was closed show at their
+/// new places as it opens, with what follows it still moving along. The
+/// content goes back into the tree before a component's `animate_layout`
+/// command runs, as it does before an `animateLayout` that comes after the
+/// signal's `set`.
+#[test]
+fn rows_changed_while_a_region_was_closed_show_at_their_new_places() {
+    const COLLAPSIBLE: &str = "<Collapsible reveal open={open()} content={content} />";
+    const OWN: &str =
+        "<View ref={(view) => { region = view; }}><If when={open()}>{content}</If></View>";
+    for (toggle, region) in [
+        ("open.set(!open());", COLLAPSIBLE),
+        ("region?.animateLayout(); open.set(!open());", OWN),
+        // Out of a handler, whose writes wait for its end.
+        (
+            "setTimeout(() => { open.set(!open()); region?.animateLayout(); }, 0);",
+            OWN,
+        ),
+    ] {
+        let app = (REVEALED_ROWS.replace("TOGGLE", toggle)).replace("REGION", region);
+        let (engine, rx) = start(&app);
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first frame");
+        let by_test_id = |test_id: &str| {
+            let view = first.items.iter().find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(test_id) => {
+                    Some(*id)
+                }
+                _ => None,
+            });
+            view.expect(test_id)
+        };
+        let press = |test_id: &str| {
+            let view = by_test_id(test_id);
+            (engine.control()).dispatch_event(view, EventKind::Press, EventPayload::None);
+        };
+        press("toggle");
+        let has =
+            |batch: &MountBatch, wanted: fn(&MountItem) -> bool| batch.items.iter().any(wanted);
+        let closed = until(&rx, |b| has(b, |i| matches!(i, MountItem::Remove { .. })));
+        assert!(has(closed.last().unwrap(), |i| matches!(
+            i,
+            MountItem::Remove { .. }
+        )));
+        press("prepend");
+        press("toggle");
+        // The top of each frame, and whether it animates.
+        let mut frames = std::collections::HashMap::new();
+        until(&rx, |batch| {
+            let mut animates = false;
+            for item in &batch.items {
+                match item {
+                    MountItem::LayoutAnimation(a) => animates = a.update.is_some(),
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(*id, (frame.origin.y.0, animates));
+                    }
+                    _ => {}
+                }
+            }
+            frames.contains_key(&by_test_id("a"))
+        });
+        assert_eq!(
+            frames.get(&by_test_id("a")),
+            Some(&(20.0, false)),
+            "{toggle}"
+        );
+        assert_eq!(
+            frames.get(&by_test_id("b")),
+            Some(&(40.0, false)),
+            "{toggle}"
+        );
+        let after = frames.get(&by_test_id("after"));
+        assert_eq!(after, Some(&(60.0, true)), "{toggle}: it is pushed along");
+    }
+}
 
 /// `nsh/base`'s `Collapsible`: its children always, its `content` after
 /// them only while the app's `open` holds, made once and kept, so what is in
@@ -7791,7 +8226,7 @@ const items = [
 
 function App() {
   const value = signal<string | null>(null);
-  const changes = signal<string[]>([]);
+  const changes = signal<(string | null)[]>([]);
   return (
     <View>
       <Select
@@ -7810,7 +8245,7 @@ function App() {
         items={items}
         defaultValue="rice"
         accessibilityLabel="Own"
-        trigger={<View accessibilityState={{ invalid: true }}><Text>Own</Text></View>}
+        trigger={<View accessibilityState={{ invalid: true, required: true }}><Text>Own</Text></View>}
       />
       <Text>{`Changes: ${changes().join(",")}`}</Text>
     </View>
@@ -7870,11 +8305,13 @@ fn a_base_select_reads_null_as_nothing_chosen_and_renders_the_apps_rows() {
     );
     let state = own.accessibility.state;
     assert!(state.invalid, "the app's invalid state");
+    assert!(state.required, "the app's required state");
     assert!(
         state.has_popup && state.expanded == Some(false),
         "{state:?}"
     );
     assert!(!trigger.accessibility.state.invalid);
+    assert!(!trigger.accessibility.state.required);
 
     // The list, its rows drawn by the app.
     engine
@@ -8204,6 +8641,654 @@ fn a_calendars_js_matcher_is_asked_once_per_date() {
         Vec::<String>::new(),
         "a turn back asks nothing"
     );
+}
+
+/// A calendar whose function takes 1 ms a day, with the focus on December
+/// 31, 2026 and the keys of its days bound: the engine, its batches, the
+/// views of the day, of the next month's button and of the app's own that
+/// sets December 10, and the keymap.
+fn slow_matcher_calendar() -> (
+    Engine,
+    Receiver<MountBatch>,
+    [nsh_core::NodeId; 3],
+    Arc<Keymap>,
+) {
+    let (engine, rx) = start_in(
+        r##"import { mount, signal, Text, View } from "nsh";
+import { Calendar } from "nsh/base";
+
+const picked = signal("none");
+const value = signal<string | null>("2026-12-31");
+const slow = () => {
+  for (const end = performance.now() + 1; performance.now() < end; );
+  return false;
+};
+mount(() => (
+  <View>
+    <Text>{`picked ${picked()}`}</Text>
+    <View
+      role="button"
+      accessibilityLabel="Set"
+      onPress={() => value.set("2026-12-10")}
+    />
+    <Calendar
+      value={value()}
+      disabledMatcher={slow}
+      nextAccessibilityLabel="Next month"
+      onChange={(e) => {
+        value.set(e.value as string | null);
+        picked.set(String(e.value));
+      }}
+    />
+  </View>
+));
+"##,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            idiom: nsh_engine::Idiom::Desktop,
+            ..Environment::default()
+        },
+    );
+    let mut all = until(&rx, |b| shows(b, "picked none"));
+    all.extend(settle(&rx));
+    let button = |label: &str| {
+        let labelled = |props: &nsh_core::ViewProps| {
+            props.accessibility.role == nsh_core::AccessibilityRole::Button
+                && props.accessibility.label.as_deref() == Some(label)
+        };
+        all.iter()
+            .flat_map(|b| b.items.iter())
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if labelled(props) => Some(*id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let [day, next, set] = ["2026-12-31", "Next month", "Set"].map(button);
+    engine
+        .control()
+        .dispatch_event(day, EventKind::Focus, EventPayload::None);
+    let keymap = until(&rx, |b| last_keymap(b).is_some())
+        .last()
+        .and_then(last_keymap)
+        .unwrap();
+    (engine, rx, [day, next, set], keymap)
+}
+
+fn last_keymap(b: &MountBatch) -> Option<Arc<Keymap>> {
+    b.items.iter().rev().find_map(|i| match i {
+        MountItem::Keymap(k) => Some(k.clone()),
+        _ => None,
+    })
+}
+
+fn press_bound(engine: &Engine, keymap: &Keymap, key: &str) {
+    let stroke = Keystroke::parse(key, nsh_engine::Os::MacOs).unwrap();
+    let KeyMatch::Fire(id) = find_in_any(keymap, stroke) else {
+        panic!("{key} is not bound")
+    };
+    engine.control().dispatch_event(
+        ROOT_ID,
+        EventKind::KeyCommand,
+        EventPayload::Value(PayloadValue::Number(f64::from(id))),
+    );
+}
+
+/// The views a batch gives the focus, in order.
+fn focuses(b: &MountBatch) -> Vec<nsh_core::NodeId> {
+    b.items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Command {
+                id,
+                command: Command::Focus,
+            } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The keys pressed ahead of the function's answers all count, in order,
+/// while the platform reports the focus of each move late: the blur of the
+/// day before, then the focus.
+#[test]
+fn keys_ahead_of_a_calendars_js_matcher_keep_their_order() {
+    // The platform takes 5 ms to report a focus, so the focus of a move
+    // comes between the keys after it.
+    for _ in 0..3 {
+        let (engine, rx, [day, ..], keymap) = slow_matcher_calendar();
+        for key in ["pagedown", "pagedown", "pagedown", "pagedown", "enter"] {
+            press_bound(&engine, &keymap, key);
+        }
+        let mut focused = day;
+        let ended = until(&rx, |b| {
+            for id in focuses(b) {
+                std::thread::sleep(Duration::from_millis(5));
+                let control = engine.control();
+                control.dispatch_event(focused, EventKind::Blur, EventPayload::None);
+                control.dispatch_event(id, EventKind::Focus, EventPayload::None);
+                focused = id;
+            }
+            !shows(b, "picked none")
+                && b.items.iter().any(
+                    |i| matches!(i, MountItem::Text { text, .. } if text.text.starts_with("picked ")),
+                )
+        });
+        assert!(shows(ended.last().unwrap(), "picked 2027-04-28"));
+    }
+}
+
+/// Keys that wait for the function's answers about January and then move in
+/// one update, there and back: a platform reports one focus for them, and
+/// the days' keys are unbound once it leaves.
+#[test]
+fn a_calendars_keys_unbind_after_moves_made_in_one_update() {
+    let (engine, rx, [day, ..], keymap) = slow_matcher_calendar();
+    for key in ["pagedown", "left", "left", "right"] {
+        press_bound(&engine, &keymap, key);
+    }
+    let mut focused = day;
+    let mut left = keymap;
+    // A view the focus only passed takes none, and one that has it reports
+    // none.
+    let mut hear = |engine: &Engine, focused: &mut nsh_core::NodeId, batches: Vec<MountBatch>| {
+        for b in &batches {
+            if let Some(k) = last_keymap(b) {
+                left = k;
+            }
+            if let Some(id) = focuses(b).pop().filter(|id| id != focused) {
+                let control = engine.control();
+                control.dispatch_event(*focused, EventKind::Blur, EventPayload::None);
+                control.dispatch_event(id, EventKind::Focus, EventPayload::None);
+                *focused = id;
+            }
+        }
+    };
+    let moved = until(&rx, |b| !focuses(b).is_empty());
+    hear(&engine, &mut focused, moved);
+    hear(&engine, &mut focused, settle(&rx));
+    assert_ne!(focused, day);
+    engine
+        .control()
+        .dispatch_event(focused, EventKind::Blur, EventPayload::None);
+    hear(&engine, &mut focused, settle(&rx));
+    let right = Keystroke::parse("right", nsh_engine::Os::MacOs).unwrap();
+    assert!(
+        !matches!(find_in_any(&left, right), KeyMatch::Fire(_)),
+        "the arrows are bound outside the days"
+    );
+}
+
+/// A calendar on December 31, 2026 whose function answers only as the test
+/// says so, and disables the days `disabled` is true for; its props are
+/// `props`. The platform reports each focus it is asked for.
+struct LateCalendar {
+    engine: Engine,
+    rx: Receiver<MountBatch>,
+    all: Vec<MountBatch>,
+    keymap: Option<Arc<Keymap>>,
+    focused: nsh_core::NodeId,
+    /// The cell of December 31 (of January 28 once January is shown).
+    day: nsh_core::NodeId,
+}
+
+impl LateCalendar {
+    fn new(disabled: &str, props: &str) -> Self {
+        let source = r##"import { mount, signal, Text, View } from "nsh";
+import { Calendar } from "nsh/base";
+
+const picked = signal("none");
+const value = signal<any>(START);
+const waiting: (() => void)[] = [];
+const matcher = ((date: string) =>
+  new Promise((answer) => waiting.push(() => answer(DISABLED)))) as any;
+const change = (next: any) => {
+  value.set(next);
+  picked.set([next].flat().join(" to "));
+};
+mount(() => (
+  <View>
+    <Text>{`picked ${picked()}`}</Text>
+    <View role="button" accessibilityLabel="Set" onPress={() => value.set("2026-12-10")} />
+    <View
+      role="button"
+      accessibilityLabel="Answer"
+      onPress={() => waiting.splice(0).forEach((answer) => answer())}
+    />
+    <View
+      role="button"
+      accessibilityLabel="Answer January"
+      onPress={() => waiting.splice(0, 35).forEach((answer) => answer())}
+    />
+    <Calendar
+      value={value()}
+      disabledMatcher={matcher}
+      nextAccessibilityLabel="Next month"
+      onChange={(e: any) => change(e.value)}
+      PROPS
+    />
+  </View>
+));
+"##;
+        let start = match props.contains("range") {
+            true => "[null, null]",
+            false => r#""2026-12-31""#,
+        };
+        // Without a value the calendar would open on the month of the day the
+        // test runs on.
+        let props = &format!(r#"defaultMonth="2026-12-01" {props}"#);
+        // (A prop is given once: nshs takes no second one.)
+        let source = [
+            "disabledMatcher={matcher}",
+            "onChange={(e: any) => change(e.value)}",
+        ]
+        .into_iter()
+        .filter(|given| props.contains(given.split_inclusive('=').next().unwrap()))
+        .fold(source.to_owned(), |source, given| source.replace(given, ""))
+        .replace("DISABLED", disabled)
+        .replace("PROPS", props)
+        .replace("START", start);
+        let (engine, rx) = start_in(
+            &source,
+            Environment {
+                os: nsh_engine::Os::MacOs,
+                idiom: nsh_engine::Idiom::Desktop,
+                ..Environment::default()
+            },
+        );
+        let all = until(&rx, |b| shows(b, "picked none"));
+        let mut calendar = Self {
+            engine,
+            rx,
+            all,
+            keymap: None,
+            focused: ROOT_ID,
+            day: ROOT_ID,
+        };
+        calendar.hear();
+        calendar.act("answer");
+        calendar.day = calendar.button("2026-12-31");
+        calendar.focus(calendar.day);
+        calendar.hear();
+        calendar
+    }
+
+    fn event(&self, id: nsh_core::NodeId, kind: EventKind) {
+        self.engine
+            .control()
+            .dispatch_event(id, kind, EventPayload::None);
+    }
+
+    fn button(&self, label: &str) -> nsh_core::NodeId {
+        self.all
+            .iter()
+            .flat_map(|b| &b.items)
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.label.as_deref() == Some(label) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {label}"))
+    }
+
+    fn focus(&mut self, id: nsh_core::NodeId) {
+        if self.focused != ROOT_ID {
+            self.event(self.focused, EventKind::Blur);
+        }
+        self.focused = id;
+        self.event(id, EventKind::Focus);
+    }
+
+    /// The batches until the engine has nothing left to run.
+    fn settled(&self) -> Vec<MountBatch> {
+        loop {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.engine.control().flush(move |idle| {
+                let _ = tx.send(idle);
+            });
+            if rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                return self.rx.try_iter().collect();
+            }
+        }
+    }
+
+    /// Takes the batches until none comes, and reports their focus.
+    fn hear(&mut self) {
+        loop {
+            let batches = self.settled();
+            let mut asked = None;
+            for b in &batches {
+                if let Some(k) = last_keymap(b) {
+                    self.keymap = Some(k);
+                }
+                asked = focuses(b).pop().or(asked);
+            }
+            self.all.extend(batches);
+            match asked.filter(|id| *id != self.focused && self.takes_focus(*id)) {
+                Some(id) => self.focus(id),
+                None => return,
+            }
+        }
+    }
+
+    /// A step of the user, the app or the function, `+` between those that
+    /// one turn takes, as the app is busy when they come.
+    fn act(&mut self, steps: &str) {
+        let (sent, busy) = std::sync::mpsc::channel::<()>();
+        let control = self.engine.control();
+        control.advance_clock(Duration::ZERO, move || {
+            let _ = busy.recv();
+        });
+        // Takes all the steps in one turn. The engine's own loop ends a turn
+        // after a frame, and on a busy machine one step takes longer.
+        control.flush(|_| {});
+        for step in steps.split('+') {
+            match step {
+                "answer" => self.event(self.button("Answer"), EventKind::Press),
+                "answer january" => self.event(self.button("Answer January"), EventKind::Press),
+                "set" => self.event(self.button("Set"), EventKind::Press),
+                "next" => self.event(self.button("Next month"), EventKind::Press),
+                "leave" => {
+                    self.event(self.focused, EventKind::Blur);
+                    self.focused = ROOT_ID;
+                }
+                "press" => self.event(self.day, EventKind::Press),
+                key => press_bound(&self.engine, self.keymap.as_ref().unwrap(), key),
+            }
+        }
+        drop(sent);
+        self.hear();
+    }
+
+    /// Whether platforms give `id` a focus asked for: not once it is no stop.
+    fn takes_focus(&self, id: nsh_core::NodeId) -> bool {
+        let items = self.all.iter().flat_map(|b| &b.items);
+        items
+            .filter_map(|i| match i {
+                MountItem::ViewProps { id: to, props } if *to == id => Some(props),
+                _ => None,
+            })
+            .next_back()
+            .is_some_and(|p| p.focusable == Some(true) && !p.accessibility.state.disabled)
+    }
+
+    /// Whether the days' Right is bound.
+    fn arrows_bound(&self) -> bool {
+        let right = Keystroke::parse("right", nsh_engine::Os::MacOs).unwrap();
+        matches!(
+            find_in_any(self.keymap.as_ref().unwrap(), right),
+            KeyMatch::Fire(_)
+        )
+    }
+
+    fn picked(&self) -> String {
+        self.all
+            .iter()
+            .flat_map(|b| &b.items)
+            .filter_map(|i| match i {
+                MountItem::Text { text, .. } => text.text.strip_prefix("picked "),
+                _ => None,
+            })
+            .next_back()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+/// What `steps` pick, the function disabling the days `disabled` is true
+/// for.
+fn late_calendar_picks(disabled: &str, props: &str, steps: &[&str]) -> String {
+    let mut calendar = LateCalendar::new(disabled, props);
+    for step in steps {
+        calendar.act(step);
+    }
+    calendar.picked()
+}
+
+/// The keys that one turn takes, there and back or over several months, end
+/// on the last one's day, with a function or without: Return picks it, and
+/// the days' keys are unbound once the focus leaves.
+#[test]
+fn a_calendars_keys_of_one_turn_leave_none_bound() {
+    let rule = r#"disabledMatcher={{ before: "2000-01-01" }}"#;
+    for props in ["", rule] {
+        for (keys, day) in [
+            ("right", "2027-01-01"),
+            ("right+left", "2026-12-31"),
+            ("right+left+right", "2027-01-01"),
+            ("pagedown+pageup+pagedown", "2027-01-31"),
+            ("pagedown+pagedown+right", "2027-03-01"),
+        ] {
+            let mut calendar = LateCalendar::new("false", props);
+            for step in [keys, "answer", "enter", "answer"] {
+                calendar.act(step);
+            }
+            assert_eq!(calendar.picked(), day, "{keys} with {props:?}");
+            calendar.act(keys);
+            calendar.act("leave");
+            assert!(
+                !calendar.arrows_bound(),
+                "{keys} with {props:?} leaves the arrows bound"
+            );
+        }
+    }
+}
+
+/// A day a key moved to gives no focus when the app takes it away in the
+/// same turn, as disabled or with its month: the days' keys are unbound once
+/// the focus leaves.
+#[test]
+fn a_calendars_keys_unbind_after_a_move_the_app_undid() {
+    for props in [
+        r#"disabledMatcher={{ before: value() === "2026-12-10" ? "2100-01-01" : "2000-01-01" }}"#,
+        r#"disabledMatcher={undefined} numberOfMonths={value() === "2026-12-10" ? 1 : 2}"#,
+    ] {
+        for steps in ["right+set", "set+right", "left+set", "set+left"] {
+            let mut calendar = LateCalendar::new("false", props);
+            calendar.act(steps);
+            calendar.act("leave");
+            assert!(!calendar.arrows_bound(), "{steps} with {props}");
+        }
+    }
+}
+
+/// A key moves at once to a day the function did not answer about. Once it
+/// disables that day the keyboard goes on to the next one left, else back,
+/// and the keys stay bound: the last Return picks where it is.
+#[test]
+fn a_calendars_keyboard_goes_on_from_a_day_its_matcher_disables() {
+    for (disabled, keys, day) in [
+        ("false", "pagedown", "2027-01-31"),
+        // On in the direction of the move.
+        (r#"date === "2027-01-31""#, "pagedown", "2027-02-01"),
+        (r#"date === "2026-11-30""#, "pageup", "2026-11-29"),
+        // None left after it that is known: back, at last to where the
+        // keyboard was.
+        (r#"date > "2027-01-20""#, "pagedown", "2027-01-20"),
+        (r#"date > "2026-12-31""#, "pagedown", "2026-12-31"),
+        (
+            r#"date > "2026-12-31""#,
+            "pagedown+pagedown+right",
+            "2026-12-31",
+        ),
+    ] {
+        let picked = late_calendar_picks(disabled, "", &[keys, "answer", "enter", "answer"]);
+        assert_eq!(picked, day, "{keys} with {disabled}");
+    }
+}
+
+/// Return on a day the function did not answer about picks that day once it
+/// did, whatever happened to the focus and the months meanwhile, and none
+/// if it disables the day.
+#[test]
+fn a_calendars_return_waits_for_its_matcher() {
+    let january = "2027-01-31";
+    for (disabled, steps, day) in [
+        ("false", &["pagedown+enter", "answer"][..], january),
+        ("false", &["pagedown", "enter", "answer"], january),
+        ("false", &["pagedown+enter", "leave", "answer"], january),
+        ("false", &["pagedown+enter", "next", "answer"], january),
+        ("false", &["pagedown+enter+next", "answer"], january),
+        ("false", &["pagedown+enter+pagedown", "answer"], january),
+        (
+            r#"date === "2027-01-31""#,
+            &["pagedown+enter", "answer"],
+            "none",
+        ),
+        // A later pick replaces it.
+        (
+            "false",
+            &["pagedown+enter", "pagedown+enter", "answer"],
+            "2027-02-28",
+        ),
+        (
+            "false",
+            &["pagedown+enter", "press", "answer"],
+            "2027-01-28",
+        ),
+        // A value the app sets counts if it came later, not if the keys
+        // came after it.
+        ("false", &["pagedown+enter", "set", "answer"], "none"),
+        (
+            "false",
+            &["enter", "pagedown+enter", "set", "answer"],
+            "2026-12-31",
+        ),
+        ("false", &["set+pagedown+enter", "answer"], january),
+        (
+            "false",
+            &["set", "press", "pagedown+enter", "answer"],
+            january,
+        ),
+    ] {
+        assert_eq!(late_calendar_picks(disabled, "", steps), day, "{steps:?}");
+    }
+}
+
+/// The answers do not turn the months back to where the keyboard was.
+#[test]
+fn a_calendars_answers_leave_the_months_the_app_turned() {
+    let mut calendar = LateCalendar::new(r#"date === "2027-01-31""#, "");
+    calendar.act("pagedown");
+    calendar.act("set");
+    let before = calendar.all.len();
+    calendar.act("answer");
+    assert!(calendar.all[before..].iter().all(|b| focuses(b).is_empty()));
+}
+
+/// A rule in place of the function that disables every later day leaves the
+/// keyboard on the last day before, without looking through all of them.
+#[test]
+fn a_calendars_keyboard_goes_on_from_a_day_a_new_rule_disables() {
+    let rule = r#"disabledMatcher={picked() === "none" ? matcher : { after: "2026-12-15" }}"#;
+    assert_eq!(
+        late_calendar_picks("false", rule, &["enter", "enter"]),
+        "2026-12-15"
+    );
+}
+
+/// An app that changes the picked date in `onChange` does not take the keys
+/// typed after that pick away.
+#[test]
+fn a_calendars_return_counts_after_the_app_changed_the_last_pick() {
+    let change =
+        r#"onChange={(e: any) => { change(e.value); value.set(e.value.replace(/..$/, "01")); }}"#;
+    for steps in [
+        &["left+enter+pagedown+enter", "answer"][..],
+        &["left+enter", "right", "pagedown+enter", "answer"],
+    ] {
+        let picked = late_calendar_picks("false", change, steps);
+        assert!(picked.starts_with("2027-01-"), "{steps:?} picked {picked}");
+    }
+}
+
+/// Both ends of a range picked before the function answered count, in
+/// order.
+#[test]
+fn a_calendars_range_waits_for_its_matcher() {
+    let keys = ["pagedown+enter", "pagedown+enter", "answer"];
+    assert_eq!(
+        late_calendar_picks("false", "range", &keys),
+        "2027-01-31 to 2027-02-28"
+    );
+    // The start is answered first, and the app changes it: the end counts.
+    let change = r#"range onChangeStart={() => value.set(["2027-01-15", null])}"#;
+    let keys = [
+        "pagedown+enter",
+        "pagedown+enter",
+        "answer january",
+        "answer",
+    ];
+    assert_eq!(
+        late_calendar_picks("false", change, &keys),
+        "2027-01-15 to 2027-02-28"
+    );
+    // A value the app sets later takes the place of both.
+    let keys = ["enter", "pagedown+enter", "set", "answer"];
+    let picked = late_calendar_picks("false", "range", &keys);
+    assert!(!picked.contains("2027"), "{picked}");
+}
+
+/// A date picker's popup on a desktop, opened on a day the app's function
+/// disables, gives the keyboard to the day after it that takes the focus,
+/// once the function answered.
+#[test]
+fn a_date_picker_opens_on_a_day_its_js_matcher_leaves_enabled() {
+    use nsh_core::AccessibilityRole;
+    let (engine, rx) = start_in(
+        r##"import { mount, Text, View } from "nsh";
+import { DatePicker } from "nsh/base";
+
+mount(() => (
+  <DatePicker
+    defaultValue="2026-10-14"
+    disabledMatcher={(date) => date.endsWith("-14")}
+    accessibilityLabel="Due"
+    trigger={<View><Text>Pick</Text></View>}
+  />
+));
+"##,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            idiom: nsh_engine::Idiom::Desktop,
+            ..Environment::default()
+        },
+    );
+    let labeled = |batches: &[MountBatch], role: AccessibilityRole, id: Option<u32>| {
+        batches
+            .iter()
+            .flat_map(|b| b.items.iter())
+            .find_map(|i| match i {
+                MountItem::ViewProps { id: at, props }
+                    if props.accessibility.role == role && id.is_none_or(|id| id == *at) =>
+                {
+                    Some((*at, props.accessibility.label.as_deref()?.to_owned()))
+                }
+                _ => None,
+            })
+    };
+    let first = until(&rx, |b| shows(b, "Pick"));
+    let (due, _) = labeled(&first, AccessibilityRole::Combobox, None).unwrap();
+    engine
+        .control()
+        .dispatch_event(due, EventKind::Press, EventPayload::None);
+    let opened = settle(&rx);
+    let focused: Vec<_> = opened
+        .iter()
+        .flat_map(|b| b.items.iter())
+        .filter_map(|i| match i {
+            MountItem::Command {
+                id,
+                command: Command::Focus,
+            } => labeled(&opened, AccessibilityRole::Button, Some(*id)),
+            _ => None,
+        })
+        .map(|(_, label)| label)
+        .collect();
+    assert_eq!(focused.last().map(String::as_str), Some("2026-10-15"));
 }
 
 const BASE_EDITOR_LINE_NUMBERS: &str = r##"import { computed, mount, signal, Text, View } from "nsh";
@@ -8640,7 +9725,7 @@ fn a_base_number_input_steps_its_field_and_refuses_text_that_is_no_number() {
             .flat_map(|b| &b.items)
             .filter_map(|i| match i {
                 MountItem::InputValue { id, text, count } if *id == field => {
-                    Some((text.clone(), *count))
+                    Some((text.clone(), *count & 0xff_ffff))
                 }
                 _ => None,
             })
@@ -8932,6 +10017,26 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             },
         );
         let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+        let bar = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .find_map(|item| match item {
+                MountItem::Component { id, .. } if is_tab_bar(item) => Some(*id),
+                _ => None,
+            })
+            .expect("the system bar");
+        let opts_out = batches.iter().flat_map(|batch| &batch.items).any(|item| {
+            matches!(
+                item,
+                MountItem::ViewStyle { id, style }
+                    if *id == bar && style.overflow_visible
+            )
+        });
+        assert_eq!(
+            opts_out,
+            os == Os::Android,
+            "the bar opts out of the Android box clip ({os:?})"
+        );
         let props = batches.iter().find_map(|batch| {
             batch.items.iter().find_map(|i| match i {
                 MountItem::ComponentProps { props, .. } => Some(props.clone()),
@@ -9458,6 +10563,7 @@ fn a_base_plot_draws_its_marks_from_the_rows() {
         canvas::{CanvasOp, Num, Paint, PathOp},
     };
     let (engine, rx) = start(BASE_PLOT);
+    crate::wait_until(|| !rx.is_empty());
     // The marks draw once the plot has its size.
     let drawings = |batches: &[MountBatch]| {
         batches
@@ -14688,7 +15794,7 @@ function App() {
           note("hold");
         }}
       />
-      <Button title="Press" onPress={() => note("button")} />
+      <Button accessibilityLabel="Press" onPress={() => note("button")} />
       <View testID="after" style={{ height: 20 }} onPress={() => note("after")} />
       <Text>{"log " + log().join("|")}</Text>
     </View>

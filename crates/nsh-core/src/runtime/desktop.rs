@@ -95,11 +95,12 @@ impl Application {
     /// Cancels the pending quit request on standalone macOS, Windows and Linux
     /// apps, including an intercepted logout or shutdown (on Windows, the
     /// user can still end the session anyway). Call `quit()` to approve
-    /// instead. Repeated requests share the pending confirmation until
-    /// answered. An unanswered system request is cancelled after 110
-    /// seconds (on macOS, before AppKit's logout timeout). Removing the last
-    /// listener also cancels it. Does nothing without a pending request
-    /// or on other platforms.
+    /// instead. On macOS, a script that asked the app to quit waits for the
+    /// same answer. Repeated requests share the pending confirmation until
+    /// answered. An unanswered request of the system or a script is cancelled
+    /// after 110 seconds (on macOS, before AppKit's logout timeout). Removing
+    /// the last listener also cancels it. Does nothing without a pending
+    /// request or on other platforms.
     pub(crate) fn cancel_quit_request(cx: &mut ModuleCx) {
         desktop(cx, DesktopCommand::CancelQuitRequest);
     }
@@ -172,7 +173,7 @@ impl Application {
     /// `quitRequest`). A promise the listener returns is awaited, 200 ms at
     /// most for all of them, while the platform waits too. `quitRequest`:
     /// the user asked to quit the app with its Quit item or the platform's
-    /// quit key (Command-Q, Ctrl+Q), as AppKit's
+    /// quit key (Command-Q, Ctrl+Q on Linux), as AppKit's
     /// `applicationShouldTerminate:`. While anything listens, these no
     /// longer quit: the app decides (it asks the user, saves, waits for work
     /// to finish), then calls `quit()`. The system ending the app (logging

@@ -301,8 +301,9 @@ pub struct PlotProps {
     pub cross_line_style: Prop<Style>,
     /// The Tailwind classes of the hover's dots (`TooltipState::dots`): one
     /// view per `Line` and `Area`, centered on its point at the row under
-    /// the pointer (its size, color and border the app's). A mark's
-    /// `hoverDotClass` replaces it for that mark's dot.
+    /// the pointer (its size, color and border the app's), none at a row of
+    /// the plot's it has no value in. A mark's `hoverDotClass` replaces it
+    /// for that mark's dot.
     pub dot_class: Prop<Option<SharedString>>,
     /// The style of the hover's dots, over `dotClass`; a mark's
     /// `hoverDotStyle` replaces it for that mark's dot.
@@ -466,6 +467,8 @@ struct PlotContext {
     marks: Signal<Vec<Mark>>,
     /// The next mark's key.
     next: Stored<u64>,
+    /// The plot goes: its marks need not leave the lists here.
+    going: Stored<bool>,
     /// The appear's time and curve.
     appear: Appear,
     /// The appear runs: the lines and areas clip to it, the bars grow, a
@@ -592,8 +595,10 @@ impl PlotContext {
     }
 
     /// Appends `entry` to `list` once the child's component body has run
-    /// and removes matching entries when the child's owner ends.
+    /// and removes matching entries when the child's owner ends, unless the
+    /// plot goes too.
     fn register_entry<T: Clone + 'static>(
+        &self,
         list: Signal<Vec<T>>,
         entry: T,
         matches: impl Fn(&T) -> bool + 'static,
@@ -607,7 +612,12 @@ impl PlotContext {
                 untracked(|| list.update(|all| all.push(entry)));
             }
         });
+        let going = self.going;
         cleanup(move || {
+            // Those a `when` or an `each` made go after the plot.
+            if going.try_with(|going| *going).unwrap_or(true) {
+                return;
+            }
             if let Some(mut all) = list.try_get() {
                 let before = all.len();
                 all.retain(|item| !matches(item));
@@ -622,7 +632,7 @@ impl PlotContext {
     fn add(&self, make: impl FnOnce(u64) -> Mark) -> u64 {
         let key = self.next.get();
         self.next.replace(key + 1);
-        Self::register_entry(self.marks, make(key), move |m| m.key == key);
+        self.register_entry(self.marks, make(key), move |m| m.key == key);
         key
     }
 
@@ -632,19 +642,19 @@ impl PlotContext {
     fn add_inset(&self, need: Memo<[f32; 2]>) {
         let key = self.next.get();
         self.next.replace(key + 1);
-        Self::register_entry(self.insets, (key, need), move |(k, _)| *k == key);
+        self.register_entry(self.insets, (key, need), move |(k, _)| *k == key);
     }
 
     /// Adds a bar series entry while the current owner lives.
     fn add_bar(&self, entry: BarEntry, matches: impl Fn(&BarEntry) -> bool + 'static) {
-        Self::register_entry(self.bars, entry, matches);
+        self.register_entry(self.bars, entry, matches);
     }
 
     /// Adds a cell series entry while the current owner lives; its key.
     fn add_cell(&self, make: impl FnOnce(u64) -> CellEntry) -> u64 {
         let key = self.next.get();
         self.next.replace(key + 1);
-        Self::register_entry(self.cells, make(key), move |c| c.key == key);
+        self.register_entry(self.cells, make(key), move |c| c.key == key);
         key
     }
 
@@ -669,7 +679,7 @@ impl PlotContext {
     ) {
         let key = self.next.get();
         self.next.replace(key + 1);
-        Self::register_entry(
+        self.register_entry(
             self.hits,
             Hit {
                 key,
@@ -1145,6 +1155,10 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     let keyed = stored(false);
     let hits = signal(Vec::<Hit>::new());
     let bars = signal(Vec::<BarEntry>::new());
+    let going = stored(false);
+    cleanup(move || {
+        going.replace(true);
+    });
     provide_context(PlotContext {
         rows: data,
         x_values,
@@ -1159,6 +1173,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         size,
         marks,
         next: stored(0),
+        going,
         appear,
         appearing,
         motion,
@@ -1195,6 +1210,8 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     });
 
     let place = TooltipPlace::new(props.tooltip_placement, props.tooltip_offset);
+    // The marks whose dot is hidden: they have no value at the hovered row.
+    let hidden = stored(Vec::<u64>::new());
     // `pointer_x`: a radial mark found the row, and the parts follow the
     // pointer rather than the row (`gpui-base`'s pie puts the cross line at
     // the cursor, and `gpui-component`'s pie tooltip follows it). `keys`:
@@ -1261,12 +1278,23 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         // The dots of the series through the row (bars have none).
         if !across {
             marks.with_untracked(|all| {
-                for mark in all {
-                    if let Some(p) = mark.near(at) {
-                        to(mark.dot_x, p.x.0);
-                        to(mark.dot_y, p.y.0);
+                hidden.with(|hidden| {
+                    for mark in all {
+                        let Some(p) = mark.at(index, at) else {
+                            mark.hide_dot(hidden);
+                            continue;
+                        };
+                        // Hidden before, at a row without a value, the dot
+                        // takes the point at once rather than glide there.
+                        if mark.show_dot(hidden) {
+                            mark.dot_x.set(p.x.0);
+                            mark.dot_y.set(p.y.0);
+                        } else {
+                            to(mark.dot_x, p.x.0);
+                            to(mark.dot_y, p.y.0);
+                        }
                     }
-                }
+                });
             });
         }
         if entering {
@@ -1288,6 +1316,8 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
             for mark in all {
                 let _ = mark.points.try_get();
             }
+            // A mark that is gone takes its hidden dot with it.
+            hidden.with(|keys| keys.retain(|key| all.iter().any(|m| m.key == *key)));
         });
         let Some(index) = hovered.get_untracked() else {
             return;
@@ -1309,12 +1339,18 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         place.row_at(at);
         cross.x.set(at);
         marks.with_untracked(|all| {
-            for mark in all {
-                if let Some(p) = mark.near(at) {
-                    mark.dot_x.set(p.x.0);
-                    mark.dot_y.set(p.y.0);
+            hidden.with(|hidden| {
+                for mark in all {
+                    match mark.at(index, at) {
+                        Some(p) => {
+                            mark.show_dot(hidden);
+                            mark.dot_x.set(p.x.0);
+                            mark.dot_y.set(p.y.0);
+                        }
+                        None => mark.hide_dot(hidden),
+                    }
                 }
-            }
+            });
         });
     });
     let interactive = props.interactive;
@@ -1372,7 +1408,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         match hover_axis.get_untracked() {
             Axis::X => {
                 let y = marks
-                    .with_untracked(|all| all.iter().find_map(|m| m.near(at)))
+                    .with_untracked(|all| all.iter().find_map(|m| m.at(i, at)))
                     .map_or(size.height.0 / 2.0, |p| p.y.0);
                 place.pointer_at(y);
             }

@@ -663,6 +663,14 @@ pub(crate) fn panel_window(surface: &Surface) -> Option<Retained<NSWindow>> {
     }
 }
 
+/// Whether `window` is on the user's desktop, if only behind others: neither
+/// closed, hidden nor minimized. A sheet begun on one that is not brings it
+/// back.
+pub(crate) fn in_place(window: &NSWindow) -> bool {
+    let sight = Sight::of(window, &NSApplication::sharedApplication(window.mtm()));
+    sight.shown && !sight.minimized
+}
+
 /// What the user sees of a window.
 #[derive(Debug, Clone, Copy)]
 struct Sight {
@@ -824,7 +832,6 @@ pub(crate) fn root_view(surface: &Surface, id: NodeId) -> Option<NshView> {
 /// The surface's window that has the keyboard: its key window, else (an
 /// app in the background has none) the frontmost of its windows on the
 /// screen, else the main window.
-#[cfg(feature = "dev")]
 pub(crate) fn key_window(surface: &Surface) -> Option<Retained<NSWindow>> {
     let main = surface.root.ns().window();
     let own: Vec<Retained<NSWindow>> = surface
@@ -1008,6 +1015,9 @@ fn apply(
     held: &Held,
     a: &WindowAttributes,
 ) {
+    if let Some(scheme) = a.color_scheme {
+        set_scheme(surface, id, window, scheme);
+    }
     if let Some(title) = &a.title {
         window.setTitle(&NSString::from_str(title));
     }
@@ -1342,8 +1352,9 @@ struct WindowLook {
     /// Clear `NSWindow.backgroundColor` to `clearColor` (else keep or
     /// restore an opaque window background).
     clear_window_background: bool,
-    /// Paint `surface.background` on the root container's layer behind the
-    /// root (skipped when transparent or covered by a backdrop view).
+    /// Paint the window's background ([`crate::system::background_of`]) on
+    /// the root container's layer behind the root (skipped when transparent
+    /// or covered by a backdrop view).
     paint_container_background: bool,
 }
 
@@ -1393,15 +1404,17 @@ fn set_look(
             .and_then(|w| w.get(&id).map(|w| w.view.clone()))
     };
     let container = root.as_ref().and_then(|r| crate::view::superview(r.ns()));
+    // Its own color scheme's, where it has one.
+    let background = crate::system::background_of(surface, id);
     if look.clear_window_background {
         window.setBackgroundColor(Some(&NSColor::clearColor()));
     } else {
-        window.setBackgroundColor(Some(&window_background(surface.background.get())));
+        window.setBackgroundColor(Some(&window_background(background)));
     }
     if let Some(layer) = container.as_ref().and_then(|c| c.layer()) {
         let cg = look
             .paint_container_background
-            .then(|| opaque_surface_color(surface.background.get()).map(crate::text::cg_color))
+            .then(|| opaque_surface_color(background).map(crate::text::cg_color))
             .flatten();
         crate::surface::quiet(|| layer.setBackgroundColor(cg.as_deref()));
     }
@@ -1977,7 +1990,14 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         closable: held.closable.get(),
         activate: held.activate.get(),
     });
-    let content = options.default_size.map_or(DEFAULT_SIZE, ns_size);
+    // AppKit's content limits (`apply`) hold only the user's resizes: the
+    // window is made within them, so it is placed at the size it shows at.
+    let limits = (a.min_size.flatten(), a.max_size.flatten());
+    let content = within_limits(
+        options.default_size.map_or(DEFAULT_SIZE, ns_size),
+        limits.0,
+        limits.1,
+    );
     let window = make_window(
         mtm,
         kind,
@@ -2044,6 +2064,7 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
                 crate::window_state::from_bounds(placement.bounds, primary),
                 false,
             );
+            hold_placed(&window, limits.0, limits.1);
         }
         None => place(
             surface,
@@ -2081,8 +2102,8 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         let windows = surface.windows.borrow();
         let w = windows.get(&id).expect("just inserted");
         apply(surface, id, &window, kind, &w.held, a);
-        // It takes the app's appearance, as the main window's root does.
-        window.setAppearance(surface.root.ns().appearance().as_deref());
+        // It takes its own color scheme's appearance, else the app's.
+        window.setAppearance(window_appearance(surface, id).as_deref());
         crate::window_state::observe(surface, Target::Own(id), &w.watch, Some(&window));
     }
     // The mode it opens in: zoomed now, in full screen once it shows.
@@ -2121,7 +2142,7 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         w.showing.set(Showing::Waiting(1));
     }
     view.set_window_of(Rc::downgrade(surface));
-    if let Some(appearance) = surface.root.ns().appearance() {
+    if let Some(appearance) = window_appearance(surface, id) {
         view.ns().setAppearance(Some(&appearance));
     }
     if crate::file_drop::accepting(surface) {
@@ -2142,7 +2163,9 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
 }
 
 /// Places a new window: at `position`, on `display`, by its `kind` and
-/// over its parent.
+/// over its parent. Without a parent it goes by the app's window in front:
+/// the main window is the hidden host of an app that opens its own, and
+/// stays where the app started.
 fn place(
     surface: &Surface,
     window: &NSWindow,
@@ -2155,19 +2178,27 @@ fn place(
     let screen = display
         .and_then(|d| crate::window_state::screen(mtm, d))
         .or_else(|| parent.and_then(|p| p.screen()))
-        .or_else(|| surface.root.ns().window().and_then(|w| w.screen()))
+        .or_else(|| key_window(surface).and_then(|w| w.screen()))
         .or_else(|| NSScreen::mainScreen(mtm));
     let Some(position) = opening_position(position, kind, parent.is_some(), display.is_some())
     else {
-        // Cascaded from the parent's (or the main window's) top left.
+        // Cascaded from the parent's (or the front window's) top left.
         let step = CASCADE * (surface.windows.borrow().len() % 8 + 1) as f64;
         let from = parent
             .map(|p| p.frame())
-            .or_else(|| surface.root.ns().window().map(|w| w.frame()));
+            .or_else(|| key_window(surface).map(|w| w.frame()));
         let top_left = from.map_or(NSPoint::new(step, step), |f| {
             NSPoint::new(f.origin.x + step, f.origin.y + f.size.height - step)
         });
         window.setFrameTopLeftPoint(top_left);
+        // The window it goes by may be at an edge, and AppKit keeps only a
+        // window with a title bar on the screen.
+        if let Some(screen) = screen {
+            window.setFrameOrigin(crate::window_state::within(
+                window.frame(),
+                screen.visibleFrame(),
+            ));
+        }
         return;
     };
     match position {
@@ -2189,7 +2220,7 @@ fn place(
 
 /// Where a window opens: the app's `position` (`WindowOptions`'
 /// `default_position`) when it gives one, else its kind's default; `None`
-/// cascades it from its parent's (or the main window's) top left. Kept
+/// cascades it from its parent's (or the front window's) top left. Kept
 /// apart from placing the window, so a default is never chosen, and
 /// applied, over the app's position.
 fn opening_position(
@@ -2204,6 +2235,56 @@ fn opening_position(
         _ if display => Some(WindowPosition::Center),
         _ => None,
     })
+}
+
+/// Content size `size` held to a window's `min` and `max` content sizes
+/// (`minSize`, `maxSize`), each axis on its own; a `min` larger than `max`
+/// wins, as it does when the window fits its content
+/// ([`clamp_content_resize_frame`]).
+fn within_limits(size: NSSize, min: Option<Size<Points>>, max: Option<Size<Points>>) -> NSSize {
+    let (min, max) = (min.map(ns_size), max.map(ns_size));
+    let axis = |value: f64, min: Option<f64>, max: Option<f64>| {
+        let value = max.map_or(value, |max| value.min(max));
+        min.map_or(value, |min| value.max(min))
+    };
+    NSSize::new(
+        axis(size.width, min.map(|s| s.width), max.map(|s| s.width)),
+        axis(size.height, min.map(|s| s.height), max.map(|s| s.height)),
+    )
+}
+
+/// Content rect `content` (Cocoa coordinates) held to `min` and `max`, its
+/// top left corner kept; `None` when it is within them.
+fn held_content(
+    content: NSRect,
+    min: Option<Size<Points>>,
+    max: Option<Size<Points>>,
+) -> Option<NSRect> {
+    let size = within_limits(content.size, min, max);
+    if size == content.size {
+        return None;
+    }
+    let top = content.origin.y + content.size.height;
+    Some(NSRect::new(
+        NSPoint::new(content.origin.x, top - size.height),
+        size,
+    ))
+}
+
+/// Holds `window`, placed where it was kept (`restoreBounds`), to its
+/// content limits, which the app may have changed since: its top left
+/// corner stays, and when that grows it past an edge of its screen it
+/// moves back as little as it takes.
+fn hold_placed(window: &NSWindow, min: Option<Size<Points>>, max: Option<Size<Points>>) {
+    let Some(content) = held_content(window.contentRectForFrameRect(window.frame()), min, max)
+    else {
+        return;
+    };
+    let mut frame = window.frameRectForContentRect(content);
+    if let Some(screen) = window.screen() {
+        frame.origin = crate::window_state::within(frame, screen.visibleFrame());
+    }
+    window.setFrame_display(frame, false);
 }
 
 /// A batch was applied: the windows waiting for their first frame show
@@ -2515,6 +2596,8 @@ pub(crate) fn screens_changed(surface: &Surface) {
     }
     // The primary window may be on a display of another scale now.
     surface.window_environment();
+    // `visibleFrame` may have changed (the Dock or menu bar) without a window frame change.
+    crate::popup::window_moved(surface);
 }
 
 // --- The key window in the background -----------------------------------------------------
@@ -2971,13 +3054,16 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
     let Some(w) = surface.windows.borrow_mut().remove(&id) else {
         return false;
     };
+    surface.window_schemes.borrow_mut().remove(&id);
     for child in children(surface, id) {
         dismiss(surface, child, WindowCloseCause::ParentClose);
     }
     dock::set(surface.key(), id, None);
     crate::input::window_closed(surface, &w.view);
     let window = w.window.clone();
+    let number = window.windowNumber();
     close(w);
+    crate::image::window_closed(number);
     lost_key(surface, &window);
     // A link made from its root would neither fire nor let the root go.
     surface.follow_windows();
@@ -3112,15 +3198,128 @@ pub(crate) fn root_containing(surface: &Surface, view: &NshView) -> Option<NshVi
         .map(|w| w.view.clone())
 }
 
-/// The app's appearance changed (`setColorScheme`): its windows follow, as
-/// the main window's root does.
-pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&objc2_app_kit::NSAppearance>) {
+/// The app's appearance changed (`setColorScheme`): its windows follow,
+/// as the main window's root does, but those with a color scheme of their
+/// own.
+pub(crate) fn set_appearance(surface: &Surface) {
     let Ok(windows) = surface.windows.try_borrow() else {
         return;
     };
-    for w in windows.values() {
-        w.window.setAppearance(appearance);
-        w.view.ns().setAppearance(appearance);
+    for (&id, w) in windows.iter() {
+        let appearance = window_appearance(surface, id);
+        w.window.setAppearance(appearance.as_deref());
+        w.view.ns().setAppearance(appearance.as_deref());
+    }
+}
+
+/// Whether window `id` (its root node) shows dark: its own color scheme
+/// (`WindowAttributes::color_scheme`), else the app's.
+pub(crate) fn window_dark(surface: &Surface, id: NodeId) -> bool {
+    match surface.window_schemes.borrow().get(&id) {
+        Some(&scheme) => scheme == nsh_core::platform::ColorScheme::Dark,
+        None => crate::system::dark(surface),
+    }
+}
+
+/// Whether the window `view` is in shows dark ([`window_dark`]): the app's
+/// while no window has a color scheme of its own.
+pub(crate) fn view_dark(surface: &Surface, view: &NshView) -> bool {
+    if surface.window_schemes.borrow().is_empty() {
+        return crate::system::dark(surface);
+    }
+    let id = root_containing(surface, view).map_or(ROOT_ID, |root| root.id());
+    window_dark(surface, id)
+}
+
+/// The root view of the window whose `NSWindow` is `window`: one of the
+/// app's own, else the surface's (the main window's).
+pub(crate) fn root_of_window(surface: &Surface, window: &NSWindow) -> NshView {
+    surface
+        .windows
+        .try_borrow()
+        .ok()
+        .and_then(|windows| {
+            windows
+                .values()
+                .find(|w| std::ptr::eq::<NSWindow>(&*w.window, window))
+                .map(|w| w.view.clone())
+        })
+        .unwrap_or_else(|| surface.root.clone())
+}
+
+/// The appearance AppKit draws window `id` (its root node) in: its own
+/// color scheme's (`WindowAttributes::color_scheme`), else the app's.
+pub(crate) fn window_appearance(
+    surface: &Surface,
+    id: NodeId,
+) -> Option<Retained<objc2_app_kit::NSAppearance>> {
+    use nsh_core::platform::{Appearance, ColorScheme};
+    match surface.window_schemes.borrow().get(&id) {
+        Some(ColorScheme::Dark) => crate::system::ns_appearance(Appearance::Dark),
+        Some(ColorScheme::Light) => crate::system::ns_appearance(Appearance::Light),
+        None => crate::system::app_ns_appearance(surface),
+    }
+}
+
+/// Window `id` (its root node, `window` its `NSWindow`) has a color scheme
+/// of its own now, or follows the app's (`None`): its frame and title bar,
+/// its views, its popups and its background take it. The main window of an
+/// embedded surface is the host's: only the surface's views take it.
+fn set_scheme(
+    surface: &Surface,
+    id: NodeId,
+    window: &NSWindow,
+    scheme: Option<nsh_core::platform::ColorScheme>,
+) {
+    {
+        let mut schemes = surface.window_schemes.borrow_mut();
+        let before = match scheme {
+            Some(scheme) => schemes.insert(id, scheme),
+            None => schemes.remove(&id),
+        };
+        if before == scheme {
+            return;
+        }
+    }
+    let appearance = window_appearance(surface, id);
+    if id == ROOT_ID {
+        surface.root.ns().setAppearance(appearance.as_deref());
+        if surface.standalone.get() {
+            // Unset, it takes the application's.
+            window.setAppearance(scheme.and(appearance.as_deref()));
+        }
+        // Behind its root, its scheme's, unless the app fills it.
+        crate::system::follow_background(surface);
+    } else {
+        window.setAppearance(appearance.as_deref());
+        if let Ok(windows) = surface.windows.try_borrow()
+            && let Some(w) = windows.get(&id)
+        {
+            w.view.ns().setAppearance(appearance.as_deref());
+            if !w.held.transparent.get() {
+                let color = match scheme {
+                    Some(scheme) => crate::system::scheme_background(surface, scheme),
+                    None => surface
+                        .background
+                        .get()
+                        .unwrap_or(nsh_core::Color::rgba(0, 0, 0, 0)),
+                };
+                window_background_of(w, color);
+            }
+        }
+    }
+    crate::popup::set_appearance_of(surface, Some(id));
+    let root = if id == ROOT_ID {
+        Some(surface.root.clone())
+    } else {
+        surface
+            .windows
+            .try_borrow()
+            .ok()
+            .and_then(|w| w.get(&id).map(|w| w.view.clone()))
+    };
+    if let Some(root) = root {
+        crate::scroll::scheme_changed(surface, &root);
     }
 }
 
@@ -3129,18 +3328,29 @@ pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&objc2_app_ki
 /// root, as the main window does behind its root, but for those that show
 /// through.
 pub(crate) fn set_background(surface: &Surface, color: nsh_core::Color) {
-    let ns = window_background(Some(color));
-    let cg = opaque_surface_color(Some(color)).map(crate::text::cg_color);
     let Ok(windows) = surface.windows.try_borrow() else {
         return;
     };
-    for w in windows.values().filter(|w| !w.held.transparent.get()) {
-        w.window.setBackgroundColor(Some(&ns));
-        if !w.held.has_backdrop()
-            && let Some(layer) = w.container.layer()
-        {
-            crate::surface::quiet(|| layer.setBackgroundColor(cg.as_deref()));
-        }
+    let schemes = surface.window_schemes.borrow();
+    for (id, w) in windows.iter().filter(|(_, w)| !w.held.transparent.get()) {
+        // A window with a color scheme of its own shows that one's.
+        let color = match schemes.get(id) {
+            Some(&scheme) => crate::system::scheme_background(surface, scheme),
+            None => color,
+        };
+        window_background_of(w, color);
+    }
+}
+
+/// Shows `color` behind window `w`'s root.
+fn window_background_of(w: &AppWindow, color: nsh_core::Color) {
+    let ns = window_background(Some(color));
+    w.window.setBackgroundColor(Some(&ns));
+    if !w.held.has_backdrop()
+        && let Some(layer) = w.container.layer()
+    {
+        let cg = opaque_surface_color(Some(color)).map(crate::text::cg_color);
+        crate::surface::quiet(|| layer.setBackgroundColor(cg.as_deref()));
     }
 }
 
@@ -3468,6 +3678,101 @@ mod tests {
                 "{kind:?}, parent {parent}, display {display}"
             );
         }
+    }
+
+    #[test]
+    fn a_window_opens_within_its_limits() {
+        let size = |w, h| Some(Size::new(Points(w), Points(h)));
+        let ns = NSSize::new;
+        // (size, min, max) -> held; each axis on its own.
+        let cases = [
+            // No limits: the size as given, the platform's default too.
+            (DEFAULT_SIZE, None, None, ns(480.0, 360.0)),
+            (ns(123.25, 4567.5), None, None, ns(123.25, 4567.5)),
+            // Within them, or at them: as given.
+            (
+                DEFAULT_SIZE,
+                size(300.0, 200.0),
+                size(900.0, 700.0),
+                DEFAULT_SIZE,
+            ),
+            (
+                DEFAULT_SIZE,
+                size(480.0, 360.0),
+                size(480.0, 360.0),
+                DEFAULT_SIZE,
+            ),
+            // Grown to `min`, one axis or both.
+            (DEFAULT_SIZE, size(760.0, 510.0), None, ns(760.0, 510.0)),
+            (DEFAULT_SIZE, size(600.0, 100.0), None, ns(600.0, 360.0)),
+            (DEFAULT_SIZE, size(100.0, 400.0), None, ns(480.0, 400.0)),
+            // Shrunk to `max`, one axis or both.
+            (DEFAULT_SIZE, None, size(300.0, 200.0), ns(300.0, 200.0)),
+            (DEFAULT_SIZE, None, size(400.0, 1000.0), ns(400.0, 360.0)),
+            (
+                ns(1000.0, 720.0),
+                size(760.0, 510.0),
+                size(800.0, 600.0),
+                ns(800.0, 600.0),
+            ),
+            // `min` wins over a smaller `max`, axis by axis.
+            (
+                DEFAULT_SIZE,
+                size(760.0, 510.0),
+                size(700.0, 400.0),
+                ns(760.0, 510.0),
+            ),
+            (
+                DEFAULT_SIZE,
+                size(760.0, 100.0),
+                size(700.0, 300.0),
+                ns(760.0, 300.0),
+            ),
+            // Larger than any screen: still `min` (it is placed with its
+            // title bar on its screen, and AppKit keeps its least size).
+            (DEFAULT_SIZE, size(5000.0, 4000.0), None, ns(5000.0, 4000.0)),
+        ];
+        for (given, min, max, held) in cases {
+            assert_eq!(
+                within_limits(given, min, max),
+                held,
+                "{given:?}, min {min:?}, max {max:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kept_window_grows_or_shrinks_from_its_top_left_corner() {
+        let size = |w, h| Some(Size::new(Points(w), Points(h)));
+        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let kept = rect(100.0, 500.0, 300.0, 200.0);
+        assert_eq!(held_content(kept, None, None), None);
+        assert_eq!(
+            held_content(kept, size(300.0, 200.0), size(300.0, 200.0)),
+            None
+        );
+        // Cocoa's origin is the bottom left corner: the top (700) stays.
+        assert_eq!(
+            held_content(kept, size(760.0, 510.0), None),
+            Some(rect(100.0, 190.0, 760.0, 510.0))
+        );
+        assert_eq!(
+            held_content(kept, None, size(250.0, 150.0)),
+            Some(rect(100.0, 550.0, 250.0, 150.0))
+        );
+        assert_eq!(
+            held_content(kept, size(100.0, 300.0), size(250.0, 900.0)),
+            Some(rect(100.0, 400.0, 250.0, 300.0))
+        );
+        // A display left of and below the primary one.
+        assert_eq!(
+            held_content(
+                rect(-1500.0, -300.0, 300.0, 200.0),
+                size(760.0, 510.0),
+                None
+            ),
+            Some(rect(-1500.0, -610.0, 760.0, 510.0))
+        );
     }
 
     fn inputs(kind: WindowKind) -> StyleInputs {

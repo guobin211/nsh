@@ -50,6 +50,10 @@ pub(crate) struct Shared {
     /// Whether the app may answer an input's edit by writing the text the
     /// input had, which queues no op ([`Host::take_ops`] looks for it).
     pub(crate) watches_texts: Cell<bool>,
+    /// Whether a `Command::LayoutAnimation` was queued since the last
+    /// [`Host::take_ops`]; render-slot recycling falls back to fresh nodes
+    /// for that turn so frame animations never run across different items.
+    pub(crate) has_layout_animation: Cell<bool>,
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
@@ -85,10 +89,7 @@ pub(crate) struct Shared {
     /// sockets), handed to their calls' `System`.
     pub(crate) system_quotas: nsh_core::element::Quotas,
     /// The VM's scheduler, for native transports that start its I/O runtime.
-    #[cfg_attr(
-        not(all(not(target_arch = "wasm32"), feature = "websocket")),
-        allow(dead_code)
-    )]
+    #[allow(dead_code)] // read with `nsh-core`'s `websocket` only
     pub(crate) scheduler: std::rc::Weak<Scheduler>,
     /// The VM's state of the runtime's Rust modules (`process`'s
     /// children), closed when the VM goes.
@@ -710,7 +711,7 @@ impl Host {
     #[doc(hidden)]
     pub fn set_extension_runtime_handler(
         &self,
-        handler: Rc<dyn Fn(crate::runtime_extensions::Event)>,
+        handler: Rc<dyn Fn(nsh_core::runtime::extension_requests::Event)>,
     ) {
         if self.fatal().is_some() || !self.cx.is_live() {
             return;
@@ -1003,6 +1004,22 @@ impl Host {
         .unwrap_or(ListItemKey::Failed)
     }
 
+    /// What recycling pool type id row `index` of virtual list `list` belongs
+    /// to (`itemType`), or `0` when untyped, out of range, or the callback
+    /// threw (reported as an uncaught exception).
+    #[doc(hidden)]
+    pub fn list_item_type(&self, list: NodeId, index: u32) -> u32 {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                crate::list::row_type(cx.as_raw().as_ptr(), list, index).unwrap_or_else(|()| {
+                    self.report::<()>(&cx, Err(rquickjs::Error::Exception));
+                    0
+                })
+            })
+        })
+        .unwrap_or(0)
+    }
+
     /// Resolves the promises of finished (or interrupted) native animations.
     pub fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.guarded(Phase::Call, || {
@@ -1069,6 +1086,7 @@ impl Host {
             out.append(&mut ops);
         }
         drop(ops);
+        self.shared.has_layout_animation.set(false);
         let mut releases = self.shared.releases.borrow_mut();
         out.extend(releases.drain(..).map(|id| Op::Release { id }));
         drop(releases);
@@ -1938,8 +1956,8 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
                 Some(button) => obj.set("pressedButton", button.name())?,
                 None => obj.set("pressedButton", Value::new_null(cx.clone()))?,
             }
-            // The button that changed here (`onMouseUp`'s), or `null` on a
-            // move.
+            // The button that changed here (`onMouseDown`'s, `onMouseUp`'s), or
+            // `null` on a move.
             match e.button {
                 Some(button) => obj.set("button", button.name())?,
                 None => obj.set("button", Value::new_null(cx.clone()))?,
@@ -3042,7 +3060,7 @@ const report = (v) => text(String(v));
             .collect()
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
+    nsh_core::__if_websocket!({
     #[test]
     fn native_future_wakes_engine_and_resumes_without_idle_polling() {
         let host = Host::new().unwrap();
@@ -3077,7 +3095,6 @@ const report = (v) => text(String(v));
         assert!(!host.has_system_tasks());
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn dropping_host_cancels_pending_native_future_and_wake_callback() {
         struct Dropped(Arc<AtomicBool>);
@@ -3115,7 +3132,6 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn stopping_host_cancels_native_work_without_dropping_snapshot() {
         struct Dropped(Arc<AtomicBool>);
@@ -3172,7 +3188,6 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn top_level_await_resumes_and_reports_rejection_on_native_wake() {
         let mut host = Host::new().unwrap();
@@ -3208,7 +3223,6 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn oom_retires_pending_native_future_without_dropping_host() {
         struct Dropped(Arc<AtomicBool>);
@@ -3240,6 +3254,7 @@ const report = (v) => text(String(v));
         assert!(dropped.load(Ordering::SeqCst));
         assert!(!host.has_system_tasks());
     }
+    } else {});
 
     #[test]
     fn host_entry_points_on_retired_context_are_noops() {
@@ -3903,6 +3918,30 @@ const report = (v) => text(String(v));
         assert_eq!(style.view.opacity, 0.5);
     }
 
+    /// A headless device can report a different time zone without moving
+    /// Windows local time. Even a machine without DST must keep its name.
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_time_keeps_its_name_when_the_device_zone_changes() {
+        use nsh_core::platform::TimeZone;
+
+        let Some(local) = TimeZone::windows() else {
+            // Windows has no ICU mapping for this setting.
+            return;
+        };
+        let host = Host::new().unwrap();
+        for zone in ["Asia/Tokyo", "Europe/Berlin"] {
+            let mut env = Environment::default();
+            env.locale_settings.time_zone = TimeZone::parse(zone).unwrap();
+            host.set_environment(&env);
+            host.eval_source(&format!(
+                "{REPORT} report(new Intl.DateTimeFormat().resolvedOptions().timeZone);"
+            ))
+            .unwrap();
+            assert_eq!(reported(&host), [local.as_str()]);
+        }
+    }
+
     /// `Intl` names local time by the zone it formats it in, whichever the
     /// environment reports (a test's, which moves no local time): the
     /// zone `resolvedOptions()` gives formats as local time does, at any
@@ -3914,10 +3953,9 @@ const report = (v) => text(String(v));
     ///
     /// The fixed-offset environment zones simulate other machines only
     /// where this machine's zone is named or observes no daylight saving:
-    /// where neither the C library nor the platform names it (a bare host
-    /// on Windows), `resolvedOptions()` reports the current offset, local
-    /// time only in the half of the year it was taken from. The named-zone
-    /// iteration runs everywhere; it is what real hosts' platforms report.
+    /// where neither the system nor the platform names it, `resolvedOptions()`
+    /// reports the current offset, local time only in the half of the year
+    /// it was taken from. The named-zone iteration runs everywhere.
     #[test]
     fn names_the_zone_it_formats_local_time_in() {
         let host = Host::new().unwrap();
@@ -3965,6 +4003,33 @@ const report = (v) => text(String(v));
             expected.push("agrees");
         }
         assert_eq!(reported(&host), expected);
+    }
+
+    /// A formatter and `toLocaleDateString` both write a month without a day
+    /// by its stand-alone name.
+    #[test]
+    fn formats_a_month_without_a_day_by_its_stand_alone_name() {
+        let host = Host::new().unwrap();
+        let mut languages = serde_json::Map::new();
+        let data = nsh_i18n::language_data("ru").unwrap();
+        languages.insert("ru".into(), serde_json::from_str(data).unwrap());
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), languages));
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const at = Date.UTC(2026, 0, 15);
+            const month = {{ timeZone: "UTC", month: "long", year: "numeric" }};
+            const day = {{ ...month, day: "numeric" }};
+            report(new Intl.DateTimeFormat("ru", month).format(at));
+            report(new Date(at).toLocaleDateString("ru", month));
+            report(new Intl.DateTimeFormat("ru", day).format(at));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["январь 2026", "январь 2026", "15 января 2026"]
+        );
     }
 
     /// `Intl` and the `toLocaleString`s format natively, in the device's
@@ -4043,7 +4108,7 @@ const report = (v) => text(String(v));
     fn formats_lists() {
         let host = Host::new().unwrap();
         let mut languages = serde_json::Map::new();
-        for lang in ["de", "ja", "tr"] {
+        for lang in ["de", "es", "ja", "tr"] {
             let data = nsh_i18n::language_data(lang).unwrap();
             languages.insert(lang.into(), serde_json::from_str(data).unwrap());
         }
@@ -4070,6 +4135,8 @@ const report = (v) => text(String(v));
             report(new Intl.ListFormat("tr").format(["Ali", "Ayşe", "Mehmet"]));
             report(new Intl.ListFormat("de").format(["Ali", "Ayşe", "Mehmet"]));
             report(new Intl.ListFormat("ja").format(["Ali", "Ayşe", "Mehmet"]));
+            report(new Intl.ListFormat("es").format(["Ana", "Iñaki"]));
+            report(new Intl.ListFormat("es", {{ type: "disjunction" }}).format(["6", "7", "8"]));
             report(JSON.stringify(new Intl.ListFormat("en", {{ type: "disjunction" }}).formatToParts(["tea", "coffee"])));
             report(JSON.stringify(new Intl.ListFormat("en", {{ type: "unit", style: "narrow" }}).formatToParts(["10", "m", "s"])));
             try {{ en().format(["a", 1]); }} catch (e) {{ report(e.name); }}
@@ -4091,6 +4158,8 @@ const report = (v) => text(String(v));
                 "Ali, Ayşe ve Mehmet",
                 "Ali, Ayşe und Mehmet",
                 "Ali、Ayşe、Mehmet",
+                "Ana e Iñaki",
+                "6, 7 u 8",
                 r#"[{"type":"element","value":"tea"},{"type":"literal","value":" or "},{"type":"element","value":"coffee"}]"#,
                 r#"[{"type":"element","value":"10"},{"type":"literal","value":" "},{"type":"element","value":"m"},{"type":"literal","value":" "},{"type":"element","value":"s"}]"#,
                 "TypeError",
@@ -4716,6 +4785,24 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// A named zone keeps its bundled abbreviations and long names even
+    /// on a machine in that zone (e.g. Pacific Standard Time on Windows).
+    #[test]
+    fn an_explicit_zone_keeps_its_bundled_names() {
+        let host = host_with_zones(&["America/Los_Angeles"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("america/los_angeles", "short").format(Date.UTC(2026, 0, 15, 20)));
+            report(time("America/Los_Angeles", "long").format(Date.UTC(2026, 6, 15, 19)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["12:00 PST", "12:00 Pacific Daylight Time"]
+        );
+    }
+
     /// A zone without a bundled long name writes its long offset, and the
     /// offset forms ignore the abbreviation.
     #[test]
@@ -4773,6 +4860,36 @@ const report = (v) => text(String(v));
         assert_eq!(
             reported(&host),
             ["12:00 EST", "12:00 EDT", "05:30 GMT+5:30"]
+        );
+    }
+
+    /// Zones elsewhere have North America's abbreviations (China's and
+    /// Cuba's `CST`, the Philippines' `PST`) at offsets of their own, and
+    /// its zones have names of other forms (`US/Eastern`).
+    #[test]
+    fn only_north_american_zones_are_written_by_name() {
+        let host = host_with_zones(&[
+            "America/Havana",
+            "Asia/Manila",
+            "Asia/Shanghai",
+            "US/Eastern",
+        ]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            for (const zone of ["Asia/Shanghai", "Asia/Manila", "America/Havana", "US/Eastern"])
+                report(["short", "long"]
+                    .map(style => time(zone, style).format(Date.UTC(2026, 0, 15, 12, 0))).join());
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "20:00 GMT+8,20:00 GMT+08:00",
+                "20:00 GMT+8,20:00 GMT+08:00",
+                "07:00 GMT-5,07:00 GMT-05:00",
+                "07:00 EST,07:00 Eastern Standard Time",
+            ]
         );
     }
 
@@ -5017,26 +5134,27 @@ const report = (v) => text(String(v));
     /// same, however late the engine gets to the frame (#5377).
     #[test]
     fn animation_frames_get_the_frame_time_not_the_run_time() {
+        let clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _guard = clock.enter();
         let host = Host::new().unwrap();
         host.eval_source(
             r#"
             globalThis.times = [];
-            globalThis.before = performance.now();
             requestAnimationFrame((t) => times.push(t));
             requestAnimationFrame((t) => times.push(t));
             "#,
         )
         .unwrap();
-        let frame_began = nsh_core::time::now();
+        clock.advance_to(clock.now() + Duration::from_millis(16));
+        let frame_began = clock.now();
         // The engine thread is busy elsewhere before it handles the frame.
-        std::thread::sleep(Duration::from_millis(80));
+        clock.advance_to(clock.now() + Duration::from_millis(80));
         host.run_frame_at(frame_began);
         host.eval_source(&format!(
-            "{REPORT}const late = performance.now() - times[0];\n\
-             report(`${{times.length}} ${{times[0] === times[1]}} ${{times[0] >= before && times[0] <= before + 20}} ${{late >= 70}}`);"
+            "{REPORT}report(`${{times}} at ${{performance.now()}}`);"
         ))
         .unwrap();
-        assert_eq!(reported(&host), ["2 true true true"]);
+        assert_eq!(reported(&host), ["16,16 at 96"]);
     }
 
     #[test]
@@ -5726,6 +5844,42 @@ const report = (v) => text(String(v));
             errors[0]
         );
         assert!(host.fatal().is_some());
+    }
+
+    /// Running out of memory while the web classes are made throws, and the VM
+    /// is still freed: QuickJS aborts the process when an object is left.
+    #[test]
+    fn a_vm_out_of_memory_in_its_first_web_global_is_freed() {
+        use rquickjs::qjs;
+        let limit = |host: &Host, bytes: i64| {
+            host.cx.with(|cx| unsafe {
+                qjs::JS_SetMemoryLimit(qjs::JS_GetRuntime(cx.as_raw().as_ptr()), bytes as _)
+            })
+        };
+        let mut failures = 0;
+        for room in (0..200_000).step_by(97) {
+            let host = Host::with_options(HostOptions {
+                harden: true,
+                ..HostOptions::default()
+            })
+            .unwrap();
+            let used = host.cx.with(|cx| unsafe {
+                let rt = qjs::JS_GetRuntime(cx.as_raw().as_ptr());
+                qjs::JS_RunGC(rt);
+                let mut usage = std::mem::zeroed::<qjs::JSMemoryUsage>();
+                qjs::JS_ComputeMemoryUsage(rt, &mut usage);
+                usage.malloc_size
+            });
+            limit(&host, used + room);
+            let done = host.eval_source("void fetch;").is_ok();
+            limit(&host, 0);
+            drop(host);
+            if done {
+                break;
+            }
+            failures += 1;
+        }
+        assert!(failures > 10, "only {failures} limits were too low");
     }
 
     #[test]

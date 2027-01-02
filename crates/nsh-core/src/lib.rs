@@ -27,6 +27,8 @@ pub mod detach_batch;
 pub mod drag;
 mod effects;
 pub mod element;
+#[doc(hidden)]
+pub mod extracted;
 pub mod fake;
 pub mod file_dialog;
 pub mod file_type;
@@ -40,6 +42,7 @@ pub mod i18n;
 pub mod id_table;
 pub mod image;
 pub mod input;
+mod input_count;
 pub mod js;
 pub mod keyboard;
 pub mod keymap;
@@ -48,6 +51,7 @@ pub mod log_file;
 pub mod main_thread;
 pub mod media_session;
 pub mod mobile;
+pub mod module_url;
 mod mount;
 pub mod navigation;
 pub mod notifications;
@@ -55,6 +59,8 @@ pub mod open_url;
 mod ops;
 pub mod overlay;
 pub mod picker;
+#[doc(hidden)]
+pub mod pieces;
 pub mod platform;
 #[doc(hidden)]
 #[cfg(any(target_os = "android", all(test, unix)))]
@@ -108,6 +114,35 @@ macro_rules! __require_svg {
              false` turns it off)"
         );
     };
+}
+
+/// The first block's items in a build with the native WebSocket client (the
+/// feature `websocket`, off the web), else the second's. `nsh-js` follows
+/// this crate's feature with it: were it a feature of its own, `nsh-engine`'s
+/// `websocket` would have to name `nsh-js?/websocket`, and Cargo resolves and
+/// locks a crate named so even for an app without JS (#9079).
+#[doc(hidden)]
+#[macro_export]
+#[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
+macro_rules! __if_websocket {
+    ({ $($yes:tt)* } else { $($no:tt)* }) => { $($yes)* };
+}
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "websocket")))]
+macro_rules! __if_websocket {
+    ({ $($yes:tt)* } else { $($no:tt)* }) => { $($no)* };
+}
+
+/// The native WebSocket client's crates, for `nsh-js`'s global `WebSocket`
+/// ([`__if_websocket!`]).
+#[doc(hidden)]
+#[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
+pub mod __websocket {
+    pub use futures_util;
+    pub use rustls;
+    pub use rustls_platform_verifier;
+    pub use tokio_tungstenite;
 }
 
 /// Declares thread-local statics as std's `thread_local!` does; on Android
@@ -164,6 +199,7 @@ pub mod transition;
 #[doc(hidden)]
 pub mod url_host;
 pub mod url_scheme;
+pub mod web_body;
 pub mod web_resource;
 pub mod websocket;
 pub mod webview;
@@ -234,7 +270,7 @@ pub use crate::{
         AccessibilityRole, AccessibilityState, AccessibilityValue, Checked, EdgeInsets,
         GestureValues, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, LiveRegion,
         PanActivation, PanDirection, PanEdge, PointerEvents, Ripple, ScrollEdge, ScrollEdgeElement,
-        ViewProps,
+        TabAfter, ViewProps,
     },
     style::{
         BorderStyle, Borders, Color, CornerRadii, DecorationDashes, DecorationStyle, EllipsizeMode,

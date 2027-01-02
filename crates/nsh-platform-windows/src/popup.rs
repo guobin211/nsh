@@ -25,7 +25,9 @@
 //!   The popup covers what the overlay draws as it draws it now (its frame,
 //!   transform, shadows and outline: [`crate::render::drawn_area`]), with
 //!   room for motion, and follows it as each frame moves or grows it (a
-//!   layout animation, an enter transition), between batches too.
+//!   layout animation, an enter transition), between batches too. A drag
+//!   preview that only moved is not drawn again: the popup shows its last
+//!   frame shifted (DirectComposition), under the pointer.
 //! - **Input**: the popup never activates (`WS_EX_NOACTIVATE`,
 //!   `MA_NOACTIVATE`): its window keeps the keyboard. Over the overlay's
 //!   frame its mouse, touch and pen input is its window's at the same point
@@ -34,6 +36,8 @@
 //!   any process, as on a system menu's shadow ([`pass_around`]). A press beyond
 //!   both (the window's frame, another app) reaches the core as
 //!   `EngineControl::press_beyond_root_of`, for that window's overlays only.
+//! - **Closing**: a popup that closes while a press is held is hidden at
+//!   once, and its window goes when the press ends ([`close`]).
 //! - **Screenshots**: a test's picture of the window ([`crate::synth`]) has
 //!   them as the screen has. The system composes the popup windows over the
 //!   window, and a picture of the window alone leaves them out: the picture
@@ -58,12 +62,14 @@ use windows::{
             MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
         },
         System::Threading::GetCurrentThreadId,
-        UI::WindowsAndMessaging::*,
+        UI::{Input::KeyboardAndMouse::GetCapture, WindowsAndMessaging::*},
     },
     core::{PCWSTR, w},
 };
 
-use crate::{compose::Composition, render::PopupDrawn, surface::Surface, view::NshView};
+use crate::{
+    compose::Composition, geom::Mat4, render::PopupDrawn, surface::Surface, view::NshView,
+};
 
 /// Room a popup keeps around what its overlay draws, in points, so that a
 /// few frames of motion fit without moving the popup each frame.
@@ -86,7 +92,10 @@ thread_local! {
     /// The popups that show, with their surfaces: what the cursor's timer
     /// looks at ([`pass_around`]).
     static SHOWN: RefCell<Vec<(isize, Weak<Surface>)>> = const { RefCell::new(Vec::new()) };
-    /// The cursor's timer, while a popup shows.
+    /// The popup windows closed during a press: hidden, destroyed once it
+    /// ends ([`destroy_closed`]).
+    static CLOSED: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    /// The cursor's timer, while a popup shows or waits in [`CLOSED`].
     static TIMER: Cell<usize> = const { Cell::new(0) };
     #[cfg(test)]
     static PRESS_BEYOND_LOG: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
@@ -97,9 +106,10 @@ pub(crate) fn take_press_beyond_for_test() -> Vec<NodeId> {
     PRESS_BEYOND_LOG.with_borrow_mut(std::mem::take)
 }
 
-/// Starts the cursor's timer while a popup shows, stops it otherwise.
+/// Starts the cursor's timer while a popup shows or a closed one waits for
+/// a press to end, stops it otherwise.
 fn follow_cursor() {
-    let any = SHOWN.with_borrow(|s| !s.is_empty());
+    let any = SHOWN.with_borrow(|s| !s.is_empty()) || CLOSED.with_borrow(|c| !c.is_empty());
     let timer = TIMER.get();
     if any && timer == 0 {
         // SAFETY: a thread timer (no window) with a callback of the right
@@ -114,7 +124,30 @@ fn follow_cursor() {
 }
 
 unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
+    destroy_closed();
     pass_around();
+}
+
+/// Whether a press is under way on this thread: a mouse button is down, or
+/// a window still has the capture its press took. The second outlasts the
+/// first while the release waits in the message queue.
+fn press_held() -> bool {
+    // SAFETY: a plain query of this thread's capture.
+    crate::box_none::button_held() || !unsafe { GetCapture() }.is_invalid()
+}
+
+/// Destroys the popup windows closed during a press, once it ended.
+fn destroy_closed() {
+    if CLOSED.with_borrow(|c| c.is_empty()) || press_held() {
+        return;
+    }
+    // Out of the list first: `WM_NCDESTROY` looks there.
+    for key in CLOSED.take() {
+        // SAFETY: a popup window of this thread; one that went with its
+        // owner left the list then.
+        let _ = unsafe { DestroyWindow(HWND(key as _)) };
+    }
+    follow_cursor();
 }
 
 /// Each popup that shows takes the pointer over its overlay's frame and
@@ -307,6 +340,12 @@ struct Popup {
     /// The popup's rectangle, in screen pixels, and its scale.
     rect: Cell<RECT>,
     scale: Cell<f32>,
+    /// What its last frame drew of a drag preview; none before its first
+    /// frame, or for another overlay.
+    preview: Cell<Option<Preview>>,
+    /// How far from the popup's corner it shows its frames, in pixels
+    /// ([`carry`]).
+    shift: Cell<(i32, i32)>,
     /// The change stamp of the view its last frame drew
     /// ([`NshView::changes`]), the surface's whole-window change then
     /// ([`Surface::whole_change`]), and the host client origin in screen pixels;
@@ -373,6 +412,25 @@ fn any_beyond(surface: &Surface) -> bool {
 /// Whether `hwnd` is the popup window of one of `surface`'s overlays.
 pub(crate) fn is_popup_of(surface: &Surface, hwnd: HWND) -> bool {
     surface.popups.list.borrow().iter().any(|p| p.hwnd == hwnd)
+}
+
+/// The window popup window `hwnd` of one of `surface`'s overlays belongs to.
+pub(crate) fn host_of(surface: &Surface, hwnd: HWND) -> Option<HWND> {
+    let list = surface.popups.list.try_borrow().ok()?;
+    list.iter().find(|p| p.hwnd == hwnd).map(|p| p.host.hwnd)
+}
+
+/// The popup windows of `surface`'s overlays that belong to window `host`.
+pub(crate) fn of_host(surface: &Surface, host: HWND) -> Vec<HWND> {
+    surface.popups.list.try_borrow().map_or_else(
+        |_| Vec::new(),
+        |list| {
+            list.iter()
+                .filter(|p| p.host.hwnd == host)
+                .map(|p| p.hwnd)
+                .collect()
+        },
+    )
 }
 
 /// Whether `hwnd` is a popup window belonging specifically to host window `host`.
@@ -490,7 +548,9 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
             .find(|p| p.view == view)
             .cloned();
         match open_one {
-            Some(popup) => follow(surface, &popup),
+            Some(popup) => {
+                follow(surface, &popup, false);
+            }
             None => {
                 let scale = host.scale(surface);
                 let needed = needed_rect(&view, client_origin(host.hwnd), scale);
@@ -503,21 +563,118 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
     }
 }
 
+impl Popup {
+    /// Shows its frames `shift` pixels from its corner; `false` if it cannot.
+    fn shift_to(&self, shift: (i32, i32)) -> bool {
+        if self.shift.get() != shift {
+            if let Err(err) = self.composition.shift(shift) {
+                log::warn!("cannot move an overlay window's frame: {err}");
+                return false;
+            }
+            self.shift.set(shift);
+        }
+        true
+    }
+}
+
+/// What the frame shown last drew of a drag preview: an overlay anchored at
+/// a point and transparent to the pointer, so it follows the pointer.
+#[derive(Clone, Copy, PartialEq)]
+struct Preview {
+    /// Where its frame starts in the frame shown, in pixels.
+    at: (f32, f32),
+    transform: Option<Mat4>,
+    /// [`NshView::content_changes`]: a move of the preview leaves it.
+    content: u64,
+}
+
+impl Preview {
+    /// The preview `view` as a popup at `rect` shows it.
+    fn of(view: &NshView, origin: POINT, rect: RECT, scale: f32) -> Option<Self> {
+        let state = view.state();
+        let anchor = state.props.overlay_anchor?;
+        if state.props.pointer_events != nsh_core::PointerEvents::None
+            || anchor.node.is_some()
+            || anchor.bounds.size != Size::default()
+        {
+            return None;
+        }
+        let transform = state.transform();
+        drop(state);
+        let (x, y) = inset(view, origin, rect, scale);
+        Some(Self {
+            at: (x * scale, y * scale),
+            transform,
+            content: view.content_changes(),
+        })
+    }
+}
+
+/// Shows a drag preview that only moved, by whole pixels, where it is now
+/// with the frame shown last, and nothing drawn: the popup shows that frame
+/// shifted. It takes a new place around the preview when that no longer
+/// fits. `false` when the preview has to be drawn. Between frames (not
+/// `painting`) it only answers: what is drawn after all needs no shift.
+fn carry(popup: &Popup, origin: POINT, scale: f32, painting: bool) -> bool {
+    // The system's blur is a tree of its own, which a shift leaves behind.
+    if popup.composition.has_backdrops() {
+        return false;
+    }
+    let current = popup.rect.get();
+    let (Some(shown), Some(now)) = (
+        popup.preview.get(),
+        Preview::of(&popup.view, origin, current, scale),
+    ) else {
+        return false;
+    };
+    let (dx, dy) = (now.at.0 - shown.at.0, now.at.1 - shown.at.1);
+    // Text drawn between two pixels looks different.
+    let whole = |d: f32| (d - d.round()).abs() <= 0.05;
+    if (now.transform, now.content) != (shown.transform, shown.content) || !whole(dx) || !whole(dy)
+    {
+        return false;
+    }
+    if !painting {
+        return true;
+    }
+    let needed = needed_rect(&popup.view, origin, scale);
+    let rect = if contains(&current, &needed) {
+        current
+    } else {
+        roomy(needed, scale)
+    };
+    let shift = (
+        dx.round() as i32 + current.left - rect.left,
+        dy.round() as i32 + current.top - rect.top,
+    );
+    if rect != current {
+        popup.rect.set(rect);
+        place(popup.hwnd, rect);
+    }
+    popup.shift_to(shift)
+}
+
 /// Moves and sizes `popup` to cover what its overlay draws now, when its
 /// rectangle no longer does (or is much larger than it); it is drawn whole
-/// again then.
-fn follow(surface: &Surface, popup: &Popup) {
+/// again then. `true` for a drag preview that only moved: the frame shown
+/// last still does ([`carry`]).
+fn follow(surface: &Surface, popup: &Popup, painting: bool) -> bool {
     let scale = popup.host.scale(surface);
-    let needed = needed_rect(&popup.view, client_origin(popup.host.hwnd), scale);
+    let origin = client_origin(popup.host.hwnd);
     let current = popup.rect.get();
     let rescaled = (popup.scale.replace(scale) - scale).abs() > f32::EPSILON;
+    if !rescaled && carry(popup, origin, scale, painting) {
+        return true;
+    }
+    let needed = needed_rect(&popup.view, origin, scale);
     if !rescaled && contains(&current, &needed) && !much_larger(&current, &needed) {
-        return;
+        return false;
     }
     let rect = roomy(needed, scale);
     popup.rect.set(rect);
     place(popup.hwnd, rect);
     popup.drawn.set(None);
+    false
 }
 
 /// A window showed, hid, moved, or changed display, scale or work area:
@@ -599,8 +756,38 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
         }
         // A layout animation or a transition moves and sizes the overlay
         // frame by frame, with no batch: the popup follows.
-        follow(surface, &popup);
+        let carried = follow(surface, &popup, true);
+        let live = popup.swap.borrow().as_ref().is_some_and(|s| !s.stale());
+        if carried && live && popup.drawn.get().is_some_and(|d| d.whole == whole) {
+            popup.drawn.set(Some(stamp));
+            continue;
+        }
         let r = popup.rect.get();
+        let scale = popup.scale.get();
+        // A frame shown shifted stays so, unless what it draws leaves it
+        // or it has the system's blur under it.
+        let (sx, sy) = popup.shift.get();
+        if (sx, sy) != (0, 0) {
+            let needed = needed_rect(&popup.view, origin, scale);
+            let shifted = RECT {
+                left: r.left + sx,
+                top: r.top + sy,
+                right: r.right + sx,
+                bottom: r.bottom + sy,
+            };
+            if !contains(&shifted, &needed) || popup.composition.has_backdrops() {
+                popup.shift_to((0, 0));
+            }
+        }
+        let (sx, sy) = popup.shift.get();
+        let frame = RECT {
+            left: r.left + sx,
+            top: r.top + sy,
+            ..r
+        };
+        // Taken before drawing, as `stamp` is: what changes meanwhile is
+        // drawn by the next frame.
+        let preview = Preview::of(&popup.view, origin, frame, scale);
         let size = (
             (r.right - r.left).max(1) as u32,
             (r.bottom - r.top).max(1) as u32,
@@ -614,8 +801,8 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
                 swap: &mut popup.swap.borrow_mut(),
                 target_scale: &popup.target_scale,
                 size,
-                scale: popup.scale.get(),
-                inset: inset(&popup.view, origin, r, popup.scale.get()),
+                scale,
+                inset: inset(&popup.view, origin, frame, scale),
                 origin_hwnd,
             },
         );
@@ -626,6 +813,12 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
             PopupDrawn::Shown => {}
             PopupDrawn::DeviceLost => return true,
             PopupDrawn::Deferred | PopupDrawn::Failed => continue,
+        }
+        popup.preview.set(preview);
+        if popup.shift.get() != (0, 0) && popup.composition.has_backdrops() {
+            // This frame brought the blur: the next one is drawn unshifted.
+            popup.drawn.set(None);
+            continue;
         }
         popup.drawn.set(Some(stamp));
         if !popup.shown.replace(true) {
@@ -988,6 +1181,8 @@ fn open(
         target_scale: Cell::new(0.0),
         rect: Cell::new(rect),
         scale: Cell::new(scale),
+        preview: Cell::new(None),
+        shift: Cell::new((0, 0)),
         drawn: Cell::new(None),
         shown: Cell::new(false),
     }))
@@ -1024,18 +1219,33 @@ pub(crate) fn capture_changed(surface: &Surface, hwnd: HWND) {
     }
 }
 
+/// Closes `popup`: off the screen at once, its window destroyed now, or when
+/// the press under way ends. A press around the overlay goes through the
+/// popup to the window below it, which captures the mouse. Destroying the
+/// popup then breaks that capture without a word: `GetCapture` still names
+/// the window, but over another process's window the moves and the release
+/// go there (#8720). Hiding it does not.
 fn close(popup: &Popup) {
     OPEN.with(|o| o.set(o.get().saturating_sub(1)));
     let key = popup.hwnd.0 as isize;
     SHOWN.with_borrow_mut(|s| s.retain(|(h, _)| *h != key));
+    // SAFETY: plain calls on the popup window, of this thread (gone already
+    // when its owner went first).
+    let waits = press_held() && unsafe { IsWindow(Some(popup.hwnd)) }.as_bool();
+    if waits {
+        // SAFETY: as above.
+        let _ = unsafe { ShowWindow(popup.hwnd, SW_HIDE) };
+        CLOSED.with_borrow_mut(|c| c.push(key));
+    }
     follow_cursor();
     // Its window draws it again while it is still in its tree, no longer
     // beyond it.
     popup.view.changed();
     popup.swap.borrow_mut().take();
-    // SAFETY: the popup window, of this thread (gone already when its
-    // owner went first: the call fails then).
-    let _ = unsafe { DestroyWindow(popup.hwnd) };
+    if !waits {
+        // SAFETY: as above; the call fails when the window is gone.
+        let _ = unsafe { DestroyWindow(popup.hwnd) };
+    }
 }
 
 fn register() {
@@ -1074,6 +1284,8 @@ unsafe extern "system" fn popup_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
     if msg == WM_NCDESTROY {
+        // Closed during a press, it went with its owner before that ended.
+        CLOSED.with_borrow_mut(|c| c.retain(|key| *key != hwnd.0 as isize));
         // SAFETY: frees the box `open` stored, once.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1476,6 +1688,195 @@ mod tests {
         unsafe { DestroyWindow(view.hwnd()).unwrap() };
     }
 
+    /// A shown window with a drag preview in a popup, whose first frame was
+    /// shown with the preview at (100, 200) client pixels.
+    struct Dragged {
+        view: Rc<crate::AppView>,
+        overlay: NshView,
+        popup: Rc<Popup>,
+    }
+
+    impl Dragged {
+        fn new() -> Self {
+            let view = crate::AppView::new(None, Default::default()).unwrap();
+            // SAFETY: shows the test host without taking focus so it can host a popup.
+            unsafe {
+                let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+            }
+            let surface = view.surface().clone();
+            let overlay = NshView::new(44, nsh_core::ViewKind::View);
+            overlay.state_mut().props.beyond_root = true;
+            overlay.state_mut().props.pointer_events = nsh_core::PointerEvents::None;
+            Self::put(&surface, &overlay, 100, 200);
+            overlay.insert_before(&surface.root, None);
+            sync(&surface);
+            let popup = surface.popups.list.borrow()[0].clone();
+            let preview = Self {
+                view,
+                overlay,
+                popup,
+            };
+            preview.show_frame();
+            preview
+        }
+
+        fn put(surface: &Surface, overlay: &NshView, px: i32, py: i32) {
+            let scale = surface.scale();
+            let (x, y) = (px as f32 / scale, py as f32 / scale);
+            let mut state = overlay.state_mut();
+            state.frame = crate::geom::rect(x, y, 64.0, 28.0);
+            state.props.overlay_anchor = Some(nsh_core::overlay::PlacedAnchor {
+                bounds: crate::geom::rect(x, y, 0.0, 0.0),
+                node: None,
+                placement: nsh_core::overlay::Placement::Bottom,
+            });
+        }
+
+        /// Moves the preview to (`px`, `py`) client pixels, paints without
+        /// waiting for the swap chain,
+        /// and returns the popup window's rectangle.
+        fn move_to(&self, px: i32, py: i32) -> RECT {
+            let surface = self.view.surface();
+            Self::put(surface, &self.overlay, px, py);
+            self.overlay.moved_translation_only();
+            sync(surface);
+            surface.paint();
+            self.window()
+        }
+
+        fn window(&self) -> RECT {
+            let mut rect = RECT::default();
+            // SAFETY: the popup window is live on this thread.
+            unsafe { GetWindowRect(self.popup.hwnd, &mut rect).unwrap() };
+            rect
+        }
+
+        /// Shows a frame of the preview as it is now.
+        fn show_frame(&self) {
+            let now = self.overlay.changes();
+            let shown = || self.popup.drawn.get().is_some_and(|d| d.view == now);
+            assert!(
+                self.view.surface().paint_until(shown),
+                "the popup draws the preview"
+            );
+        }
+
+        /// Where (`px`, `py`) client pixels are in the frame the popup shows.
+        fn place_in_frame(&self, px: i32, py: i32) -> (i32, i32) {
+            let origin = client_origin(self.view.hwnd());
+            let window = self.window();
+            let (sx, sy) = self.popup.shift.get();
+            (
+                origin.x + px - window.left - sx,
+                origin.y + py - window.top - sy,
+            )
+        }
+
+        /// How many frames the popup presented.
+        fn presents(&self) -> u32 {
+            self.popup.swap.borrow().as_ref().unwrap().presents()
+        }
+    }
+
+    impl Drop for Dragged {
+        fn drop(&mut self) {
+            clear(self.view.surface(), self.view.hwnd());
+            // SAFETY: destroys the test window owned by this thread.
+            unsafe { DestroyWindow(self.view.hwnd()).unwrap() };
+        }
+    }
+
+    #[test]
+    fn a_drag_preview_that_only_moved_is_not_drawn_again() {
+        let preview = Dragged::new();
+        let shown = preview.place_in_frame(100, 200);
+        let frames = preview.presents();
+        // A move within the motion room leaves the window where it is.
+        let window = preview.window();
+        assert_eq!(preview.move_to(107, 209), window);
+        // After it, and after long moves, back too, what the popup shows is
+        // under the pointer.
+        for (px, py) in [(107, 209), (180, 240), (114, 184), (300, 90)] {
+            preview.move_to(px, py);
+            assert_eq!(preview.place_in_frame(px, py), shown, "at {px}, {py}");
+        }
+        preview.show_frame();
+        assert_eq!(preview.place_in_frame(300, 90), shown);
+        assert_eq!(preview.presents(), frames);
+    }
+
+    #[test]
+    fn a_drag_preview_that_changed_is_drawn_again() {
+        let preview = Dragged::new();
+        // Its content changed: its window stays while the preview fits.
+        let (window, frames) = (preview.window(), preview.presents());
+        preview.overlay.changed();
+        assert_eq!(preview.move_to(107, 209), window);
+        preview.show_frame();
+        assert_eq!((preview.window(), preview.presents()), (window, frames + 1));
+        // Moved after that, the new frame stays under the pointer.
+        let shown = preview.place_in_frame(107, 209);
+        assert_ne!(preview.move_to(180, 240), window);
+        assert_eq!(preview.place_in_frame(180, 240), shown);
+        // So it is after the device was lost, or the whole window changed.
+        device_lost(preview.view.surface());
+        preview.move_to(190, 240);
+        preview.show_frame();
+        assert_eq!(preview.presents(), 1, "a new swap chain");
+        let frames = preview.presents();
+        preview.view.surface().invalidate();
+        // Drawn again while the popup shows its frames shifted: in place.
+        preview.move_to(195, 240);
+        assert_ne!(preview.popup.shift.get(), (0, 0));
+        preview.show_frame();
+        assert_eq!(preview.presents(), frames + 1);
+        let drawn = preview.popup.preview.get().unwrap().at;
+        let at = preview.place_in_frame(195, 240);
+        assert_eq!((drawn.0.round() as i32, drawn.1.round() as i32), at);
+        // Half a pixel further, it is drawn there.
+        let half = 0.5 / preview.view.surface().scale();
+        preview.overlay.state_mut().frame.origin.x.0 += half;
+        preview.overlay.moved_translation_only();
+        preview.show_frame();
+        assert_eq!(preview.presents(), frames + 2);
+    }
+
+    #[test]
+    fn a_drag_preview_over_the_systems_blur_is_drawn_as_it_moves() {
+        let preview = Dragged::new();
+        preview.move_to(104, 203);
+        assert_ne!(preview.popup.shift.get(), (0, 0));
+        let at = crate::compose::Placement {
+            matrix: windows_numerics::Matrix3x2::identity(),
+            size: (64, 28),
+            clip: crate::render::rect_f(0.0, 0.0, 64.0, 28.0),
+            radii: [0.0; 4],
+            continuous: false,
+            alpha: 1.0,
+        };
+        preview.popup.composition.backdrops_placed(&[at]);
+        if !preview.popup.composition.has_backdrops() {
+            return; // Windows 10: no blur.
+        }
+        let frames = preview.presents();
+        preview.move_to(107, 209);
+        preview.show_frame();
+        assert_eq!(preview.popup.shift.get(), (0, 0));
+        assert_eq!(preview.presents(), frames + 1);
+    }
+
+    #[test]
+    fn another_overlay_is_drawn_as_it_moves() {
+        let overlay = Dragged::new();
+        overlay.overlay.state_mut().props.pointer_events = Default::default();
+        overlay.overlay.changed();
+        overlay.show_frame();
+        let (window, frames) = (overlay.window(), overlay.presents());
+        assert_eq!(overlay.move_to(107, 209), window);
+        overlay.show_frame();
+        assert_eq!((overlay.window(), overlay.presents()), (window, frames + 1));
+    }
+
     #[test]
     fn window_moved_wakes_popup_only_when_host_origin_changes_or_popup_needs_paint() {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -1590,5 +1991,77 @@ mod tests {
         clear(&surface, view.hwnd());
         // SAFETY: destroys the test host window owned by this thread.
         unsafe { DestroyWindow(view.hwnd()).unwrap() };
+    }
+
+    // Destroying a popup during a press breaks the capture of the window
+    // the press went to: past it, moves and the release go to the window
+    // under the pointer (#8720). It hides, and goes when the press ends.
+    #[test]
+    fn a_popup_closed_during_a_press_hides_and_goes_when_the_press_ends() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+
+        let view = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = view.surface().clone();
+        // SAFETY: shows the test host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let overlay = NshView::new(46, nsh_core::ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        overlay.insert_before(&surface.root, None);
+        let open = || {
+            overlay.state_mut().props.beyond_root = true;
+            sync(&surface);
+            let hwnd = surface.popups.list.borrow()[0].hwnd;
+            // SAFETY: shows the test's own popup without stealing focus.
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            hwnd
+        };
+        let close = || {
+            overlay.state_mut().props.beyond_root = false;
+            sync(&surface);
+            assert!(surface.popups.list.borrow().is_empty());
+        };
+        // SAFETY: plain queries.
+        let exists = |hwnd: HWND| unsafe { IsWindow(Some(hwnd)) }.as_bool();
+        // SAFETY: plain queries.
+        let visible = |hwnd: HWND| unsafe { IsWindowVisible(hwnd) }.as_bool();
+
+        // No press: gone at once.
+        let first = open();
+        close();
+        assert!(!exists(first));
+
+        // SAFETY: the capture a press on the window takes.
+        unsafe { SetCapture(view.hwnd()) };
+        let second = open();
+        close();
+        assert!(exists(second) && !visible(second));
+        // Another overlay may open and close during the same press.
+        let third = open();
+        assert!(visible(third) && !visible(second));
+        close();
+        destroy_closed();
+        assert!(exists(second) && exists(third));
+        // The timer that waits runs with no popup shown.
+        assert!(TIMER.get() != 0);
+        // SAFETY: the press ends.
+        unsafe { ReleaseCapture().unwrap() };
+        destroy_closed();
+        assert!(!exists(second) && !exists(third));
+        assert_eq!(TIMER.get(), 0);
+
+        // The window goes during the press: so does its closed popup, and
+        // nothing waits for it.
+        // SAFETY: as above.
+        unsafe { SetCapture(view.hwnd()) };
+        let last = open();
+        close();
+        assert!(exists(last));
+        clear(&surface, view.hwnd());
+        // SAFETY: destroys the test host window owned by this thread.
+        unsafe { DestroyWindow(view.hwnd()).unwrap() };
+        assert!(!exists(last));
+        assert!(CLOSED.with_borrow(|c| c.is_empty()));
     }
 }

@@ -70,6 +70,7 @@ mod scrollable;
 pub(crate) mod services;
 pub(crate) mod status_bar;
 mod style;
+pub(crate) use style::PaintPatch;
 mod system;
 pub(crate) mod task;
 pub mod tokens;
@@ -79,7 +80,9 @@ pub(crate) mod watch;
 
 #[doc(hidden)]
 pub use events::scroll_landed;
-pub(crate) use events::{download_target, with_scroll_landed};
+pub(crate) use events::{
+    AppWindow, EventWindow, download_target, for_app, with_event_window, with_scroll_landed,
+};
 
 /// Whether this build carries the text of declarations: the documentation
 /// and TypeScript of the specs, which only make `.nsh/types` (feature
@@ -173,7 +176,7 @@ pub use self::{
         ComponentRef, ElementRef, ElementTarget, ElementTargets, EvaluateOptions, Evaluation,
         FollowTarget, ScrollEdgeTarget,
     },
-    engine_context::{EngineContext, EngineContextGuard, engine_context},
+    engine_context::{EngineContext, EngineContextGuard, engine_context, inline_root},
     env::Environment,
     events::{
         CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, GpuViewErrorEvent,
@@ -317,6 +320,7 @@ pub mod __private {
     pub use super::{
         callback::NamedArgs,
         class::__private::*,
+        component::{Queued, event_bit},
         prop::{set_held, set_plain},
         value::object_field,
     };

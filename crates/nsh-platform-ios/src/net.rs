@@ -9,23 +9,27 @@
 //! the task reads as its `HTTPBodyStream` (sent chunked).
 
 use std::{
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{Sender, channel},
     },
+    time::Duration,
 };
 
+use nsh_core::pieces::Pieces;
 use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
 use nsh_platform_apple::{
+    body_stream::body_stream,
+    head_deadline::{self, HeadDeadline, TIMED_OUT},
     http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly},
     shared_data::shared_data,
 };
 use objc2::{
-    AnyThread, DefinedClass, define_class, msg_send,
+    AnyThread, DefinedClass, Message, define_class, msg_send,
     rc::Retained,
     runtime::{NSObject, ProtocolObject},
 };
@@ -67,15 +71,22 @@ pub(crate) fn embedded_network(app: EmbeddedApp) -> (Arc<dyn Network>, ImageSess
 /// Bytes the bound stream pair buffers between the writer and the task.
 const BODY_BUFFER: usize = 64 << 10;
 
+/// How long a request may go without moving before its response's head. (The
+/// body has no deadline: an event stream may be quiet for long.)
+const HEAD_LIMIT: Duration = Duration::from_secs(60);
+
 /// A task: its session's number ([`Session`]) and, as those repeat from one
 /// session to the next, its identifier.
 type TaskKey = (u32, usize);
 
-/// A task under way: what the delegate reports to, and how much of its
-/// response is stored.
+/// A task under way: what the delegate reports to, how much of its response
+/// is stored, and its deadline until the response's head.
 struct Reporting {
     events: FetchEvents,
     keep: Keep,
+    head: Option<HeadDeadline>,
+    /// The body when it is still in a file: a task may ask for it again.
+    pieces: Option<Pieces>,
 }
 
 type Tasks = Mutex<FxHashMap<TaskKey, Reporting>>;
@@ -101,15 +112,55 @@ fn cache_policy(cache: HttpCache) -> NSURLRequestCachePolicy {
 /// Reports `event` for the task (dropped when the task is not known: it
 /// was cancelled or already completed).
 fn report(session: u32, task: &NSURLSessionTask, event: FetchEvent) {
-    let key = (session, task.taskIdentifier());
+    report_of((session, task.taskIdentifier()), event);
+}
+
+fn report_of(key: TaskKey, event: FetchEvent) {
     let mut tasks = tasks().lock().expect("tasks");
     let done = matches!(event, FetchEvent::End | FetchEvent::Failed(_));
     if let Some(task) = tasks.get_mut(&key) {
+        if matches!(event, FetchEvent::Head(_)) {
+            task.head = None;
+        }
         (task.events)(event);
     }
     if done {
         tasks.remove(&key);
     }
+}
+
+/// Task `key` moved, which puts its deadline off.
+fn moved(key: TaskKey) {
+    let mut tasks = tasks().lock().expect("tasks");
+    if let Some(head) = tasks.get_mut(&key).and_then(|task| task.head.as_mut()) {
+        head.moved();
+    }
+}
+
+/// Whether a timer runs [`end_late`]: one for all tasks, however many start.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Fails the tasks whose deadline passed; how long until the next one's.
+fn end_late() -> Option<Duration> {
+    let mut tasks = tasks().lock().expect("tasks");
+    let mut next: Option<Duration> = None;
+    tasks.retain(|_, task| {
+        let Some(head) = &task.head else {
+            return true;
+        };
+        let Some(left) = head.left() else {
+            (task.events)(FetchEvent::Failed(TIMED_OUT.to_owned()));
+            head.task().cancel();
+            return false;
+        };
+        next = Some(next.map_or(left, |next| next.min(left)));
+        true
+    });
+    if next.is_none() {
+        // Under the lock: a task registered later starts the timer again.
+        WATCHED.store(false, Ordering::Relaxed);
+    }
+    next
 }
 
 struct UrlSessionNetwork {
@@ -254,11 +305,14 @@ impl UrlSessionNetwork {
             return Box::new(Failed);
         };
         let ns = NSMutableURLRequest::requestWithURL(&url);
+        head_deadline::no_timeout(&ns);
         // `GET` is what a request is made with.
         if request.method != "GET" {
             ns.setHTTPMethod(&NSString::from_str(&request.method));
         }
-        ns.setCachePolicy(cache_policy(request.cache));
+        if request.cache != HttpCache::Default {
+            ns.setCachePolicy(cache_policy(request.cache));
+        }
         if !cookies {
             ns.setHTTPShouldHandleCookies(false);
         }
@@ -279,11 +333,19 @@ impl UrlSessionNetwork {
                 &NSString::from_str("Content-Type"),
             );
         }
-        let mut writer = None;
+        let (mut writer, mut pieces) = (None, None);
         match &request.body {
             HttpBody::Empty => {}
             HttpBody::Bytes(bytes) => ns.setHTTPBody(Some(&NSData::with_bytes(bytes))),
             HttpBody::Shared(bytes) => ns.setHTTPBody(Some(&shared_data(bytes.clone()))),
+            // The delegate gives the stream they are sent from.
+            HttpBody::Pieces(parts) => {
+                ns.setValue_forHTTPHeaderField(
+                    Some(&NSString::from_str(&parts.len().to_string())),
+                    &NSString::from_str("Content-Length"),
+                );
+                pieces = Some(parts.clone());
+            }
             HttpBody::Stream => {
                 let (mut input, mut output) = (None, None);
                 NSStream::getBoundStreamsWithBufferSize_inputStream_outputStream(
@@ -304,7 +366,10 @@ impl UrlSessionNetwork {
             true => &sessions.follow,
             false => &sessions.manual,
         };
-        let task = session.session.dataTaskWithRequest(&ns);
+        let task = match &pieces {
+            Some(_) => Retained::into_super(session.session.uploadTaskWithStreamedRequest(&ns)),
+            None => session.session.dataTaskWithRequest(&ns),
+        };
         let key = (session.number, task.taskIdentifier());
         let store = request.cache != HttpCache::NoStore;
         let keep = (sessions.memory_only).keep(&request.method, &request.headers, store, cookies);
@@ -315,8 +380,20 @@ impl UrlSessionNetwork {
             events = Box::new(move |e| (reported.lock().expect("events"))(e));
             (output, shared)
         });
+        let head = Some(HeadDeadline::new(
+            Retained::into_super(task.clone()),
+            HEAD_LIMIT,
+        ));
         // Registered before the task starts: the delegate may report at once.
-        (tasks().lock().expect("tasks")).insert(key, Reporting { events, keep });
+        (tasks().lock().expect("tasks")).insert(
+            key,
+            Reporting {
+                events,
+                keep,
+                head,
+                pieces,
+            },
+        );
         let body = writer.map(|(output, events)| {
             let (tx, rx) = channel::<Option<Vec<u8>>>();
             let output = Output(output);
@@ -327,6 +404,9 @@ impl UrlSessionNetwork {
             tx
         });
         task.resume();
+        if !WATCHED.swap(true, Ordering::Relaxed) {
+            head_deadline::watch(HEAD_LIMIT, end_late);
+        }
         Box::new(Task { task, key, body })
     }
 }
@@ -377,19 +457,18 @@ impl FetchTask for Failed {
     fn cancel(self: Box<Self>) {}
 }
 
-/// The head of an HTTP response.
-fn head(response: &NSURLResponse, requested: Option<Retained<NSURL>>) -> Result<HttpHead, String> {
-    let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() else {
-        return Err("not an HTTP response".to_owned());
-    };
+/// The head of an HTTP response to `task`, whose session follows redirects if
+/// `follow`. (The request is copied to be looked at, so only when it matters.)
+fn head(response: &NSHTTPURLResponse, task: &NSURLSessionTask, follow: bool) -> HttpHead {
     let url = response.URL();
-    let redirected = (requested.as_ref().zip(url.as_ref())).is_some_and(|(r, url)| r != url);
+    let redirected =
+        follow && (requested(task).as_ref().zip(url.as_ref())).is_some_and(|(r, url)| r != url);
     let url = url
-        .or(requested)
+        .or_else(|| requested(task))
         .and_then(|url| url.absoluteString())
         .map(|url| url.to_string())
         .unwrap_or_default();
-    let (keys, values) = http.allHeaderFields().to_vecs();
+    let (keys, values) = response.allHeaderFields().to_vecs();
     let headers = keys
         .iter()
         .zip(values.iter())
@@ -399,14 +478,14 @@ fn head(response: &NSURLResponse, requested: Option<Retained<NSURL>>) -> Result<
             Some((k.to_string(), v.to_string()))
         })
         .collect();
-    Ok(HttpHead {
-        status: http.statusCode() as u16,
+    HttpHead {
+        status: response.statusCode() as u16,
         // HTTP/2 and 3 have no reason phrases; browsers report "" too.
         status_text: String::new(),
         redirected,
         url,
         headers,
-    })
+    }
 }
 
 /// The URL the task was made with.
@@ -439,11 +518,12 @@ define_class!(
         fn will_redirect(
             &self,
             _session: &NSURLSession,
-            _task: &NSURLSessionTask,
+            task: &NSURLSessionTask,
             response: &NSHTTPURLResponse,
             request: &NSURLRequest,
             completion: &block2::DynBlock<dyn Fn(*mut NSURLRequest)>,
         ) {
+            moved((self.ivars().session, task.taskIdentifier()));
             let next = if self.ivars().follow {
                 self.ivars().memory_only.redirected(response);
                 request as *const NSURLRequest as *mut NSURLRequest
@@ -453,16 +533,36 @@ define_class!(
             completion.call((next,));
         }
 
+        #[unsafe(method(URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:))]
+        fn did_send_body_data(
+            &self,
+            _session: &NSURLSession,
+            task: &NSURLSessionTask,
+            _sent: i64,
+            _total: i64,
+            _expected: i64,
+        ) {
+            moved((self.ivars().session, task.taskIdentifier()));
+        }
+
         #[unsafe(method(URLSession:task:needNewBodyStream:))]
         fn need_new_body_stream(
             &self,
             _session: &NSURLSession,
-            _task: &NSURLSessionTask,
+            task: &NSURLSessionTask,
             completion: &block2::DynBlock<dyn Fn(*mut NSInputStream)>,
         ) {
-            // A streamed body cannot be sent again (after an authentication
-            // challenge or a 307 / 308): the task fails.
-            completion.call((std::ptr::null_mut(),));
+            let key = (self.ivars().session, task.taskIdentifier());
+            let pieces = (tasks().lock().expect("tasks").get(&key)).and_then(|t| t.pieces.clone());
+            let stream = pieces.and_then(|pieces| {
+                let failed = move |why| report_of(key, FetchEvent::Failed(why));
+                body_stream(task.retain(), pieces, failed)
+            });
+            // Another streamed body cannot be sent again (after an
+            // authentication challenge or a 307 / 308): the task fails.
+            completion.call((stream
+                .as_deref()
+                .map_or(std::ptr::null_mut(), |s| ptr::from_ref(s).cast_mut()),));
         }
 
         #[unsafe(method(URLSession:task:didCompleteWithError:))]
@@ -489,18 +589,19 @@ define_class!(
             response: &NSURLResponse,
             completion: &block2::DynBlock<dyn Fn(NSURLSessionResponseDisposition)>,
         ) {
-            match head(response, requested(task)) {
-                Ok(head) => {
-                    let answer = Answer::new(&head.headers);
-                    report(self.ivars().session, task, FetchEvent::Head(head));
-                    completion.call((NSURLSessionResponseDisposition::Allow,));
-                    self.settle(task, answer);
-                }
-                Err(e) => {
-                    report(self.ivars().session, task, FetchEvent::Failed(e));
-                    completion.call((NSURLSessionResponseDisposition::Cancel,));
-                }
-            }
+            let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() else {
+                let error = "not an HTTP response".to_owned();
+                report(self.ivars().session, task, FetchEvent::Failed(error));
+                completion.call((NSURLSessionResponseDisposition::Cancel,));
+                return;
+            };
+            // First, so that the body is on its way meanwhile. It is reported
+            // on this queue, after the head.
+            completion.call((NSURLSessionResponseDisposition::Allow,));
+            let head = head(http, task, self.ivars().follow);
+            let answer = Answer::new(&head.headers);
+            report(self.ivars().session, task, FetchEvent::Head(head));
+            self.settle(task, response, answer);
         }
 
         #[unsafe(method(URLSession:dataTask:willCacheResponse:completionHandler:))]
@@ -542,8 +643,8 @@ define_class!(
 );
 
 impl Delegate {
-    /// Settles how much of `task`'s response is stored.
-    fn settle(&self, task: &NSURLSessionTask, answer: Answer) {
+    /// Settles how much of `response`, `task`'s, is stored.
+    fn settle(&self, task: &NSURLSessionTask, response: &NSURLResponse, answer: Answer) {
         let key = (self.ivars().session, task.taskIdentifier());
         let known = |keep: Option<Keep>| {
             let mut tasks = tasks().lock().expect("tasks");
@@ -553,7 +654,8 @@ impl Delegate {
         };
         // Not under the lock: it asks the cookies.
         if let Some(keep) = known(None) {
-            known(Some(self.ivars().memory_only.settle(keep, task, answer)));
+            let keep = self.ivars().memory_only.settle(keep, response, answer);
+            known(Some(keep));
         }
     }
 

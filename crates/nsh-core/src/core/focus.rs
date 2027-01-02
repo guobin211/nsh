@@ -4,8 +4,12 @@ use super::*;
 
 impl<M: TextEngine> Core<M> {
     /// A page's `supportedOrientations` (0: none): changed in place, so it
-    /// keeps its place among the others.
+    /// keeps its place among the others. On the root it is the app's.
     pub(super) fn set_page_orientations(&mut self, key: Key, bits: u8) {
+        if key == self.root {
+            self.app_orientations = bits;
+            return;
+        }
         match self.orientation_pages.iter_mut().find(|(k, _)| *k == key) {
             Some(page) if bits != 0 => page.1 = bits,
             Some(_) => self.orientation_pages.retain(|&(k, _)| k != key),
@@ -17,10 +21,11 @@ impl<M: TextEngine> Core<M> {
     /// Sends the orientations of the page that decides them when they
     /// changed (once per commit): the last to get its setting of those in
     /// the tree and displayed, so a page kept in a tab that is not shown
-    /// (`display: none`) does not decide while another tab is. Pages with a
-    /// setting are few, and the walk is up their ancestors only.
+    /// (`display: none`) does not decide while another tab is. With no such
+    /// page the app's own setting stands. Pages with a setting are few, and
+    /// the walk is up their ancestors only.
     pub(super) fn sync_orientations(&mut self) {
-        if self.orientation_pages.is_empty() && self.orientations_shown == 0 {
+        if self.orientation_pages.is_empty() && self.orientations_shown == self.app_orientations {
             return;
         }
         let bits = self
@@ -28,7 +33,7 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .rev()
             .find(|&&(key, _)| self.displayed_in_tree(key))
-            .map_or(0, |&(_, bits)| bits);
+            .map_or(self.app_orientations, |&(_, bits)| bits);
         if bits != self.orientations_shown {
             self.orientations_shown = bits;
             self.commands
@@ -511,6 +516,27 @@ impl<M: TextEngine> Core<M> {
     /// Whether `key` is an input that takes no focus, as it is disabled.
     pub(super) fn refuses_focus(&self, key: Key) -> bool {
         self.nodes[key as usize].kind == Kind::Input && self.input_disabled(key)
+    }
+
+    /// Whether the pointer gives view `key` no focus
+    /// (`Command::FocusInPlace`): it or a view around it is
+    /// `focusable={false}` (an editor's toolbar, whose presses leave the
+    /// editor the focus) or disabled, as the platforms ask of the view a
+    /// press is on. A popup or a dialog is not in the view the app put it in.
+    pub(super) fn refuses_pointer_focus(&self, mut key: Key) -> bool {
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if node.states & crate::tailwind::state::DISABLED != 0
+                || node.props.as_ref().and_then(|p| p.focusable) == Some(false)
+            {
+                return true;
+            }
+            if node.shows_apart() {
+                break;
+            }
+            key = node.parent;
+        }
+        false
     }
 
     /// Whether `key` or a view around it is disabled. A popup or a dialog

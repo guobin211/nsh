@@ -4,15 +4,19 @@
 //! package (a `#[path]` into a sibling crate does not ship with it).
 #![cfg(any(target_os = "macos", target_os = "ios"))]
 
+// Outlines with the same segments, for the iOS backend's animations, no API of
+// apps': hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod animated_path;
 pub mod audio;
 // `backgroundClip: "text"` painting of the macOS and iOS text views, no API
 // of apps': hidden from the docs, so it stays out of what NSH keeps
 // compatible.
 #[doc(hidden)]
 pub mod background_clip;
-// Each side's part of a box whose border sides differ, for the backends'
-// rings, no API of apps': hidden from the docs, so it stays out of what NSH
-// keeps compatible.
+pub mod body_stream;
+// The sides of borders that differ, for the backends' decorations, no API of
+// apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod border_parts;
 // The colors the macOS and iOS canvases paint with, kept across replays, no
@@ -35,6 +39,10 @@ pub mod core_text;
 // what NSH keeps compatible.
 #[doc(hidden)]
 pub mod generations;
+// The colors of the macOS and iOS backends' gradient layers, no API of apps':
+// hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod gradient_layer;
 pub mod handoff;
 // Keeping every window of an AppKit app off the screen while it draws, for
 // the macOS and GPUI development hosts' `--headless`, no API of apps': hidden
@@ -42,6 +50,9 @@ pub mod handoff;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod headless;
+// Shared by the macOS and iOS network stacks, as `http_store` is.
+#[doc(hidden)]
+pub mod head_deadline;
 // The cookies, credentials and HTTP cache of the sessions behind `fetch`, for
 // the macOS and iOS network stacks, no API of apps': hidden from the docs, so
 // it stays out of what NSH keeps compatible.
@@ -74,6 +85,11 @@ pub mod media_session;
 #[doc(hidden)]
 pub mod network;
 pub mod notifications;
+// Rounded boxes as Core Graphics paths, for the backends' decorations, no API
+// of apps': hidden from the docs, so it stays out of what NSH keeps
+// compatible.
+#[doc(hidden)]
+pub mod outline;
 // ImageIO's decoding and encoding of the images the macOS and iOS pickers
 // prepare, no API of apps': hidden from the docs, so it stays out of what
 // NSH keeps compatible.
@@ -102,11 +118,19 @@ pub mod sight;
 // of apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod text_access;
+// How far a text's shadow reaches past its view on macOS and iOS, no API of
+// apps': hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod text_shadow;
 // The logger NSH's release runners and its iOS SDK install, no API of apps':
 // hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod unified_log;
 mod unnamed_files;
+// The dialogs of web pages iOS and macOS share, no API of apps': hidden
+// from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod web_dialog;
 // The `WKDownload` transport iOS and macOS share, no API of apps': hidden
 // from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]

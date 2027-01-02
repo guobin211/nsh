@@ -97,6 +97,11 @@ impl std::fmt::Debug for ComponentContext {
 }
 
 impl ComponentContext {
+    /// The surface's engine.
+    pub(crate) fn control(&self) -> &EngineControl {
+        &self.control
+    }
+
     /// Emits event `name` with `data`: the handler `on<Name>` gets it.
     pub fn emit(&self, name: &str, data: JsonValue) {
         self.control.dispatch_event(
@@ -291,7 +296,7 @@ impl ComponentHost {
     }
 
     /// Hands the component the bound props' values that changed since
-    /// they were last handed over.
+    /// they were last handed over; returns whether any prop moved.
     pub(crate) fn push(
         &mut self,
         bindings: &[(
@@ -299,17 +304,25 @@ impl ComponentHost {
             nsh_core::animation::NodeId,
         )],
         animator: &crate::animation::Animator,
-    ) {
+    ) -> bool {
         use nsh_core::animation::AnimatedPropValue;
         let Some(component) = self.component.as_mut() else {
-            return;
+            return false;
         };
+        let mut changed = false;
         self.bound
             .moved(bindings, animator, |name, value| match value {
-                AnimatedPropValue::Color(argb) => component.set_animated_color(name, argb),
-                AnimatedPropValue::Number(n) => component.set_animated_number(name, n),
+                AnimatedPropValue::Color(argb) => {
+                    component.set_animated_color(name, argb);
+                    changed = true;
+                }
+                AnimatedPropValue::Number(n) => {
+                    component.set_animated_number(name, n);
+                    changed = true;
+                }
                 _ => {}
             });
+        changed
     }
 
     /// Its bindings changed or its component is new: what is bound is

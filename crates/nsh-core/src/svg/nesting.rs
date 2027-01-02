@@ -7,18 +7,23 @@
 //!
 //! The bound is an upper one whatever a reference looks like. It does not read
 //! references as usvg does, where a difference would hide one: any `#` in a
-//! value or a stylesheet with a `url` counts as a reference to every element
-//! whose `id` starts alike ([`key`]). It takes time linear in the document,
-//! but for reading a stylesheet's rules ([`Nesting::by_class`]), which is
-//! limited.
+//! value with a `url`, or after a parenthesis in a stylesheet with one, counts
+//! as a reference to every element whose `id` starts alike ([`key`]). It takes
+//! time linear in the document, but for reading a stylesheet's rules
+//! ([`Nesting::by_class`]), which is limited.
 
 use std::{
     borrow::Cow,
     cell::LazyCell,
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, hash_map::Entry},
 };
 
 use roxmltree::{Document, Node, NodeId};
+
+use super::{
+    limits::{self, has_word, style_text},
+    matching::Random,
+};
 
 /// The levels a reference takes, for the calls that convert and draw what it
 /// refers to: more than a nested element's.
@@ -51,14 +56,20 @@ pub(super) struct Nesting {
     /// Whether elements may refer to each other in a cycle. usvg cuts those,
     /// some of them only once they are [`MAX_NESTED`] deep.
     pub(super) cyclic: bool,
+    /// Whether a `<use>` copies an element, of which usvg may make any number.
+    pub(super) uses: bool,
 }
 
 impl Nesting {
-    /// None for a document with more references than [`MAX_LINKS`].
-    pub(super) fn of(doc: &Document<'_>) -> Option<Self> {
-        let sheets = Sheets::of(doc);
+    /// None for a document with more references than [`MAX_LINKS`]. `has_sheets` is
+    /// false for one that is known to have no stylesheet.
+    pub(super) fn of(doc: &Document<'_>, has_sheets: bool) -> Option<Self> {
+        let sheets = match has_sheets {
+            true => Sheets::of(doc),
+            false => Sheets::default(),
+        };
         let nesting = Self::within(doc, &sheets, None)?;
-        let length: usize = sheets.texts.iter().map(String::len).sum();
+        let length: usize = sheets.texts.iter().map(|text| text.len()).sum();
         // Reading the rules takes the stack of a selector.
         if nesting.levels <= super::MAX_LEVELS
             || sheets.levels > super::MAX_INLINE_LEVELS
@@ -74,7 +85,7 @@ impl Nesting {
     /// to more than is drawn: the classes tell that they are not in each other.
     /// There is none if the rules hold more than [`MAX_VALUES`] or lead to more
     /// than [`MAX_LINKS`].
-    pub(super) fn by_class(doc: &Document<'_>, sheets: &Sheets) -> Option<Self> {
+    pub(super) fn by_class(doc: &Document<'_>, sheets: &Sheets<'_>) -> Option<Self> {
         let mut rules = simplecss::StyleSheet::new();
         for text in &sheets.texts {
             rules.parse_more(text);
@@ -91,7 +102,7 @@ impl Nesting {
     /// is one of the elements that have it, not one from anywhere.
     fn within(
         doc: &Document<'_>,
-        sheets: &Sheets,
+        sheets: &Sheets<'_>,
         rules: Option<&simplecss::StyleSheet<'_>>,
     ) -> Option<Self> {
         let mut graph = Graph::default();
@@ -103,14 +114,46 @@ impl Nesting {
     }
 }
 
+/// How deep the elements of a document are in each other.
+pub(super) struct Copies {
+    /// See [`Nesting`].
+    pub(super) levels: u64,
+    pub(super) cyclic: bool,
+    /// Those with the copies of `<use>`, but not what a resource holds.
+    pub(super) depth: u64,
+}
+
+impl Copies {
+    /// None for a document with more references than [`MAX_LINKS`].
+    pub(super) fn of(doc: &Document<'_>) -> Option<Self> {
+        let sheets = Sheets::of(doc);
+        let mut graph = Graph::default();
+        graph.add_references(doc, &sheets, None)?;
+        graph.add_elements(doc)?;
+        let Nesting { levels, cyclic, .. } = graph.nesting();
+        Some(Self {
+            levels,
+            cyclic,
+            depth: graph.copies()[0],
+        })
+    }
+}
+
 /// What an `id` and a reference to it have in common: the text up to the first
 /// character a reference may end at. usvg takes the text after a `#` up to a
 /// space, a quote or a parenthesis (and leaves out white space at its end) as
 /// an id, so equal ids have equal keys, though an id holds such characters.
 /// Ending at a `#` too keeps the time linear in a text of many.
 fn key(id: &str) -> &str {
-    let end = id.find(|c: char| matches!(c, '\'' | '"' | ')' | '#') || c.is_whitespace());
-    &id[..end.unwrap_or(id.len())]
+    let is_end = |c: char| matches!(c, '\'' | '"' | ')' | '#') || c.is_whitespace();
+    // Most are of ASCII, which takes less to look through as bytes.
+    let is_other = |&byte: &u8| !byte.is_ascii() || is_end(byte.into());
+    let end = id.as_bytes().iter().position(is_other);
+    match end {
+        Some(end) if id.as_bytes()[end].is_ascii() => &id[..end],
+        Some(_) => &id[..id.find(is_end).unwrap_or(id.len())],
+        None => id,
+    }
 }
 
 /// The keys of what `text` may refer to.
@@ -118,25 +161,21 @@ fn references(text: &str) -> impl Iterator<Item = &str> {
     text.match_indices('#').map(|(at, _)| key(&text[at + 1..]))
 }
 
+/// The keys of what the `url()`s in `text` may refer to, which leaves out the
+/// colors of a stylesheet. usvg takes white space and a quote before the `#`.
+fn url_references(text: &str) -> impl Iterator<Item = &str> {
+    let is_url = |&(at, _): &(usize, &str)| {
+        let before = text[..at].trim_end_matches(|c: char| c.is_whitespace() || "'\"".contains(c));
+        before.ends_with('(')
+    };
+    let found = text.match_indices('#').filter(is_url);
+    found.map(|(at, _)| key(&text[at + 1..]))
+}
+
 /// Whether `text` holds what every reference but an `href` starts with. A
 /// filter's may have a space before the parenthesis.
 fn has_url(text: &str) -> bool {
     text.contains("url")
-}
-
-/// Whether `text` holds `word`, in any case.
-fn has_word(text: &str, word: &str) -> bool {
-    let (text, word) = (text.as_bytes(), word.as_bytes());
-    let is_first = |byte: &u8| byte.eq_ignore_ascii_case(&word[0]);
-    let mut rest = text;
-    while let Some(at) = rest.iter().position(is_first) {
-        let found = rest[at..].get(..word.len());
-        if found.is_some_and(|found| found.eq_ignore_ascii_case(word)) {
-            return true;
-        }
-        rest = &rest[at + 1..];
-    }
-    false
 }
 
 /// Whether `text` holds a paint that a marker takes from the shape it is on.
@@ -173,32 +212,60 @@ fn is_plain_gradient(node: Node<'_, '_>) -> bool {
 
 /// What the document's stylesheets hold.
 #[derive(Default)]
-pub(super) struct Sheets {
-    /// Their texts. A comment splits an element's text; usvg joins it.
-    texts: Vec<String>,
+pub(super) struct Sheets<'a> {
+    texts: Vec<Cow<'a, str>>,
     /// The levels of the longest selector, which simplecss reads and matches
     /// recursively.
     levels: u64,
 }
 
-impl Sheets {
-    pub(super) fn of(doc: &Document<'_>) -> Self {
+impl<'a> Sheets<'a> {
+    pub(super) fn of(doc: &'a Document<'_>) -> Self {
         let mut sheets = Self::default();
         for style in doc.descendants() {
-            if !style.is_element() || style.tag_name().name() != "style" {
+            if style.tag_name().name() != "style" {
                 continue;
             }
-            let text: String = style
-                .children()
-                .filter(Node::is_text)
-                .filter_map(|text| text.text())
-                .collect();
+            let text = style_text(style);
             sheets.levels = sheets.levels.max(selector_levels(&text));
             sheets.texts.push(text);
         }
         sheets
     }
 }
+
+/// The first place from `at` that is not in a chunk of bytes without any that
+/// `is_sought`.
+#[inline(always)]
+pub(super) fn skip<const N: usize>(
+    bytes: &[u8],
+    mut at: usize,
+    is_sought: impl Fn(u8) -> bool,
+) -> usize {
+    while let Some(chunk) = bytes.get(at..).and_then(<[u8]>::first_chunk::<N>) {
+        // All of them, not the first: that is several at a time.
+        let found = chunk
+            .iter()
+            .fold(0, |found, &byte| found | u8::from(is_sought(byte)));
+        if found != 0 {
+            break;
+        }
+        at += N;
+    }
+    at
+}
+
+/// The bytes that [`selector_levels`] looks at.
+static COUNTED: [bool; 256] = {
+    let mut counted = [false; 256];
+    let bytes = b",{}>+ \t\n\r\x0c*[(";
+    let mut at = 0;
+    while at < bytes.len() {
+        counted[bytes[at] as usize] = true;
+        at += 1;
+    }
+    counted
+};
 
 /// An upper bound on the levels of the longest selector in `sheet`: a comment
 /// takes a call to skip, a combinator one to match. It is not read as
@@ -208,6 +275,10 @@ fn selector_levels(sheet: &str) -> u64 {
     let (mut longest, mut selector) = (0u64, 0);
     let bytes = sheet.as_bytes();
     for (at, byte) in bytes.iter().enumerate() {
+        // Nearly all are none of these.
+        if !COUNTED[usize::from(*byte)] {
+            continue;
+        }
         match byte {
             b',' | b'{' | b'}' => selector = 0,
             b'>' | b'+' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' => {
@@ -233,8 +304,15 @@ fn selector_levels(sheet: &str) -> u64 {
 struct Vertex {
     /// How deep the elements in this one nest, up to the next referable ones.
     levels: u64,
-    edges: Vec<Edge>,
+    /// The first of its [`Edge`]s, from 1.
+    edges: u32,
     is_pattern: bool,
+    /// Whether it is a key of references that may count anywhere in the
+    /// document: in a stylesheet, or inherited by what is in the element that has
+    /// them.
+    is_anywhere: bool,
+    /// Whether what is in an element may ask for such a reference of it.
+    is_container: bool,
 }
 
 /// A way from one [`Vertex`] to another.
@@ -245,6 +323,8 @@ struct Edge {
     /// Whether it leads into a resource, rather than into an element inside
     /// this one or one a `<use>` copies there.
     resource: bool,
+    /// The next one from the same [`Vertex`], from 1.
+    next: u32,
 }
 
 /// What the rules for a class refer to.
@@ -257,25 +337,54 @@ struct Class {
 }
 
 /// What leads to what, over the elements that references may lead to.
-#[derive(Default)]
 struct Graph<'a> {
     /// The first one is the root.
     vertices: Vec<Vertex>,
+    /// Of all vertices: a list for each would take most of the time.
+    edges: Vec<Edge>,
+    /// What was last in `keys` and in `copied`: many references are to one
+    /// element.
+    last_key: (&'a str, usize),
+    last_copied: (&'a str, usize),
     /// The vertex of each key that something refers to.
-    keys: HashMap<&'a str, usize>,
+    keys: HashMap<&'a str, usize, Random>,
     /// The vertex of each id a `<use>` copies the first element of. It is the
     /// whole id, as usvg reads it from an `href`: an `id` that is in a document
     /// twice would otherwise make a cycle where there is none.
-    copied: HashMap<&'a str, usize>,
+    copied: HashMap<&'a str, usize, Random>,
     /// The element that has a reference, and the way from it.
     references: Vec<(NodeId, Edge)>,
-    /// The keys of references that may count anywhere in the document: in a
-    /// stylesheet, or inherited by what is in the element that has them.
-    anywhere: HashSet<usize>,
     /// Whether a shape's paint may be drawn in its marker (`context-fill`).
     context: bool,
+    /// See [`Nesting::uses`].
+    uses: bool,
     /// How many vertices and references there are, up to [`MAX_LINKS`].
     links: usize,
+}
+
+impl Default for Graph<'_> {
+    fn default() -> Self {
+        Self {
+            vertices: Vec::new(),
+            edges: Vec::new(),
+            last_key: ("", 0),
+            last_copied: ("", 0),
+            // Most documents refer to nothing.
+            keys: HashMap::with_hasher(Random::NONE),
+            copied: HashMap::with_hasher(Random::NONE),
+            references: Vec::new(),
+            context: false,
+            uses: false,
+            links: 0,
+        }
+    }
+}
+
+/// Adds `edge` to those of the vertex `from`, to be its first.
+fn add_edge(vertices: &mut [Vertex], edges: &mut Vec<Edge>, from: usize, edge: Edge) {
+    let next = vertices[from].edges;
+    edges.push(Edge { next, ..edge });
+    vertices[from].edges = edges.len() as u32;
 }
 
 /// The methods that return an [`Option`] have none past [`MAX_LINKS`].
@@ -299,22 +408,46 @@ impl<'a> Graph<'a> {
     }
 
     fn key(&mut self, key: &'a str) -> Option<usize> {
+        // The vertex 0 is the root.
+        if self.last_key.0 == key && self.last_key.1 != 0 {
+            return Some(self.last_key.1);
+        }
+        if self.keys.is_empty() {
+            self.keys = HashMap::with_capacity_and_hasher(8, Random::default());
+        }
         let next = self.vertices.len();
         let vertex = *self.keys.entry(key).or_insert(next);
         if vertex == next {
             self.add_vertex(Vertex::default())?;
         }
+        self.last_key = (key, vertex);
         Some(vertex)
     }
 
     /// The vertex of what a `<use>` copies, whose `href` is to `id`.
     fn copy(&mut self, id: &'a str) -> Option<usize> {
+        if self.last_copied.0 == id && self.last_copied.1 != 0 {
+            return Some(self.last_copied.1);
+        }
+        if self.copied.is_empty() {
+            self.copied = HashMap::with_capacity_and_hasher(8, Random::default());
+        }
         let next = self.vertices.len();
         let vertex = *self.copied.entry(id).or_insert(next);
         if vertex == next {
             self.add_vertex(Vertex::default())?;
         }
+        self.last_copied = (id, vertex);
         Some(vertex)
+    }
+
+    /// The edge that a list goes on with.
+    fn edge(&self, next: u32) -> Option<&Edge> {
+        self.edges.get((next as usize).wrapping_sub(1))
+    }
+
+    fn edges_from(&self, vertex: &Vertex) -> impl Iterator<Item = &Edge> {
+        std::iter::successors(self.edge(vertex.edges), |edge| self.edge(edge.next))
     }
 
     /// Adds what `rules` refer to, and returns the classes that do.
@@ -342,15 +475,17 @@ impl<'a> Graph<'a> {
                 for key in references(declaration.value) {
                     let to = self.key(key)?;
                     let Some(class) = &mut class else {
-                        self.anywhere.insert(to);
+                        self.vertices[to].is_anywhere = true;
                         continue;
                     };
                     self.link()?;
-                    self.vertices[class.vertex].edges.push(Edge {
+                    let edge = Edge {
                         to,
                         levels: REFERENCE,
                         resource: true,
-                    });
+                        next: 0,
+                    };
+                    add_edge(&mut self.vertices, &mut self.edges, class.vertex, edge);
                     if is_own(declaration.name) {
                         class.own.push(to);
                     } else {
@@ -365,7 +500,7 @@ impl<'a> Graph<'a> {
     fn add_references(
         &mut self,
         doc: &'a Document<'_>,
-        sheets: &'a Sheets,
+        sheets: &'a Sheets<'_>,
         rules: Option<&'a simplecss::StyleSheet<'_>>,
     ) -> Option<()> {
         self.add_vertex(Vertex::default())?;
@@ -378,20 +513,23 @@ impl<'a> Graph<'a> {
             inherit |= has_word(text, "inherit") && OWN.iter().any(|name| has_word(text, name));
             self.context |= is_context(text);
             if rules.is_none() && has_url(text) {
-                for key in references(text) {
+                for key in url_references(text) {
                     let key = self.key(key)?;
-                    self.anywhere.insert(key);
+                    self.vertices[key].is_anywhere = true;
                 }
             }
         }
-        let mut containers = HashSet::new();
         for node in doc.descendants().filter(Node::is_element) {
             let is_use = node.tag_name().name() == "use";
             let is_container =
                 LazyCell::new(|| is_use || node.children().any(|child| child.is_element()));
             let mut refer = |graph: &mut Self, name: &str, value: &'a str| -> Option<()> {
-                inherit |= is_own(name) && value.trim().eq_ignore_ascii_case("inherit");
-                if !value.contains('#') || (name != "href" && !has_url(value)) {
+                inherit |= value.len() >= "inherit".len()
+                    && is_own(name)
+                    && value.trim().eq_ignore_ascii_case("inherit");
+                // Most with a `#` are a color. A `url` has a parenthesis in any syntax.
+                let is_url = || value.contains('(') && has_url(value);
+                if !value.contains('#') || (name != "href" && !is_url()) {
                     return Some(());
                 }
                 if is_use && name == "href" {
@@ -402,6 +540,7 @@ impl<'a> Graph<'a> {
                         to: graph.copy(id)?,
                         levels: REFERENCE,
                         resource: false,
+                        next: 0,
                     };
                     return graph.add_reference(node.id(), edge);
                 }
@@ -411,21 +550,26 @@ impl<'a> Graph<'a> {
                         to: key,
                         levels: REFERENCE,
                         resource: true,
+                        next: 0,
                     };
                     graph.add_reference(node.id(), edge)?;
                     if !*is_container {
                         continue;
                     }
                     if is_own(name) || name == "href" {
-                        containers.insert(key);
+                        graph.vertices[key].is_container = true;
                     } else {
-                        graph.anywhere.insert(key);
+                        graph.vertices[key].is_anywhere = true;
                     }
                 }
                 Some(())
             };
             for attribute in node.attributes() {
                 let value = attribute.value();
+                // A digit, or a list of numbers that may be long.
+                if value.len() < 2 || matches!(attribute.name(), "d" | "points") {
+                    continue;
+                }
                 if attribute.name() == "style" {
                     self.context |= is_context(value);
                     if has_url(value) || has_word(value, "inherit") {
@@ -435,8 +579,9 @@ impl<'a> Graph<'a> {
                         }
                     }
                 } else {
-                    self.context |=
-                        matches!(attribute.name(), "fill" | "stroke") && is_context(value);
+                    self.context |= !value.starts_with('#')
+                        && matches!(attribute.name(), "fill" | "stroke")
+                        && is_context(value);
                     refer(self, attribute.name(), value)?;
                 }
             }
@@ -452,25 +597,40 @@ impl<'a> Graph<'a> {
                         to: class.vertex,
                         levels: 0,
                         resource: false,
+                        next: 0,
                     };
                     self.add_reference(node.id(), edge)?;
                     if *is_container {
-                        containers.extend(class.own.drain(..));
-                        self.anywhere.extend(class.inherited.drain(..));
+                        for key in class.own.drain(..) {
+                            self.vertices[key].is_container = true;
+                        }
+                        for key in class.inherited.drain(..) {
+                            self.vertices[key].is_anywhere = true;
+                        }
                     }
                 }
             }
         }
         if inherit {
-            self.anywhere.extend(containers);
+            for vertex in &mut self.vertices {
+                vertex.is_anywhere |= vertex.is_container;
+            }
         }
+        self.uses = !self.copied.is_empty();
         Some(())
     }
 
     /// Adds the elements referred to, after the references.
     fn add_elements(&mut self, doc: &Document<'_>) -> Option<()> {
+        if let [root] = &mut *self.vertices {
+            // Nothing is referred to.
+            root.levels = u64::from(limits::deepest(doc)) + 1;
+            return Some(());
+        }
         // By XML node: its level, and the vertex of the element it is in.
-        let mut nodes: Vec<(u64, usize)> = Vec::new();
+        let mut nodes: Vec<(u64, usize)> = Vec::with_capacity(doc.descendants().len());
+        self.edges
+            .reserve(self.references.len() + 2 * self.vertices.len());
         // Parents come before what is in them.
         for node in doc.descendants() {
             let (level, parent) = match node.parent() {
@@ -507,11 +667,13 @@ impl<'a> Graph<'a> {
                     for (from, levels) in keys.map(|key| (key, 0)).chain([(parent, level - above)])
                     {
                         self.links += 1;
-                        self.vertices[from].edges.push(Edge {
+                        let edge = Edge {
                             to: vertex,
                             levels,
                             resource: false,
-                        });
+                            next: 0,
+                        };
+                        add_edge(&mut self.vertices, &mut self.edges, from, edge);
                     }
                     if self.links > MAX_LINKS {
                         return None;
@@ -520,11 +682,10 @@ impl<'a> Graph<'a> {
             }
             nodes.push((level, vertex));
         }
-        for (node, mut edge) in self.references.drain(..) {
+        for (node, mut edge) in std::mem::take(&mut self.references) {
             let (level, vertex) = nodes[node.get_usize()];
-            let vertex = &mut self.vertices[vertex];
-            edge.levels += level - vertex.levels;
-            vertex.edges.push(edge);
+            edge.levels += level - self.vertices[vertex].levels;
+            add_edge(&mut self.vertices, &mut self.edges, vertex, edge);
         }
         let mut deepest = vec![0; self.vertices.len()];
         for &(level, vertex) in &nodes {
@@ -548,26 +709,31 @@ impl<'a> Graph<'a> {
                 continue;
             }
             longest[start] = OPEN;
-            stack.push((start, 0, self.vertices[start].levels));
+            stack.push((
+                start,
+                self.vertices[start].edges,
+                self.vertices[start].levels,
+            ));
             while let Some((vertex, next, levels)) = stack.last_mut() {
-                let Some(edge) = self.vertices[*vertex].edges.get(*next) else {
+                let Some(edge) = self.edge(*next) else {
                     longest[*vertex] = *levels;
                     stack.pop();
                     continue;
                 };
                 if !follow(edge) {
-                    *next += 1;
+                    *next = edge.next;
                     continue;
                 }
                 match longest[edge.to] {
                     OPEN => return None,
                     UNSEEN => {
                         longest[edge.to] = OPEN;
-                        stack.push((edge.to, 0, self.vertices[edge.to].levels));
+                        let to = &self.vertices[edge.to];
+                        stack.push((edge.to, to.edges, to.levels));
                     }
                     beyond => {
                         *levels = (*levels).max(edge.levels + beyond);
-                        *next += 1;
+                        *next = edge.next;
                     }
                 }
             }
@@ -575,13 +741,22 @@ impl<'a> Graph<'a> {
         Some(longest)
     }
 
-    /// The elements that have one of `keys`.
-    fn elements(&self, keys: &HashSet<usize>) -> impl Iterator<Item = usize> {
-        let edges = keys.iter().flat_map(|&key| &self.vertices[key].edges);
+    /// The elements that references from anywhere lead to.
+    fn anywhere(&self) -> impl Iterator<Item = usize> {
+        let keys = self.vertices.iter().filter(|vertex| vertex.is_anywhere);
+        let edges = keys.flat_map(|key| self.edges_from(key));
         edges.map(|edge| edge.to)
     }
 
-    fn nesting(&self) -> Nesting {
+    fn nesting(&mut self) -> Nesting {
+        if let [root] = &*self.vertices {
+            // Nothing is referred to.
+            return Nesting {
+                levels: root.levels,
+                cyclic: false,
+                uses: self.uses,
+            };
+        }
         let into = |longest: &[u64], elements: &mut dyn Iterator<Item = usize>| {
             elements.map(|to| REFERENCE + longest[to]).sum::<u64>()
         };
@@ -590,15 +765,14 @@ impl<'a> Graph<'a> {
         // times on into what is referred to from anywhere.
         let longest = self.longest(|_| true);
         let cyclic = longest.is_none();
-        let mut resources = Cow::Borrowed(&self.anywhere);
         // In a cycle, any reference counts as one from anywhere.
         let longest = longest.unwrap_or_else(|| {
-            let edges = self.vertices.iter().flat_map(|vertex| &vertex.edges);
-            let keys = edges.filter(|edge| edge.resource).map(|edge| edge.to);
-            resources.to_mut().extend(keys);
+            for edge in self.edges.iter().filter(|edge| edge.resource) {
+                self.vertices[edge.to].is_anywhere = true;
+            }
             self.copies()
         });
-        let mut levels = longest[0] + into(&longest, &mut self.elements(&resources));
+        let mut levels = longest[0] + into(&longest, &mut self.anywhere());
         if self.context {
             // Drawing the paint of the shape a marker is on (or a `<use>` has)
             // leads into its pattern from in there. Each pattern is still
@@ -615,9 +789,7 @@ impl<'a> Graph<'a> {
             let (count, deepest) = patterns.fold((0, 0), |(count, deepest), pattern| {
                 (count + 1, longest[pattern].max(deepest))
             });
-            let mut others = self
-                .elements(&resources)
-                .filter(|vertex| !is_pattern(vertex));
+            let mut others = self.anywhere().filter(|vertex| !is_pattern(vertex));
             let again = into(&longest, &mut others);
             levels = levels.max(
                 longest[0]
@@ -625,7 +797,11 @@ impl<'a> Graph<'a> {
                     + again.saturating_mul(count + 1),
             );
         }
-        Nesting { levels, cyclic }
+        Nesting {
+            levels,
+            cyclic,
+            uses: self.uses,
+        }
     }
 
     /// The levels of the longest way from each vertex that enters no resource.
@@ -634,7 +810,7 @@ impl<'a> Graph<'a> {
             // usvg refuses copies in a cycle once they nest too deep. Those it
             // finds none in (another element had the `id`) enter each once.
             let once = self.vertices.iter().map(|vertex| {
-                let edges = vertex.edges.iter().filter(|edge| !edge.resource);
+                let edges = self.edges_from(vertex).filter(|edge| !edge.resource);
                 edges.map(|edge| edge.levels).max().unwrap_or(0)
             });
             let once = once.sum::<u64>();

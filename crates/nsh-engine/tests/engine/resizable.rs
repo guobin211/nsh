@@ -12,7 +12,7 @@ use crate::{
 };
 
 const APP: &str = r#"import { mount, signal, Text, View } from "nsh";
-import { Button, DockArea, ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import { Button, DockArea, ResizablePanel, ResizablePanelGroup, type DockAreaLayout } from "nsh/base";
 import { Window } from "nsh/desktop";
 
 console.log("resizable app starts");
@@ -20,7 +20,7 @@ console.log("resizable app starts");
 const axis = signal<"horizontal" | "vertical">("horizontal");
 const leftSize = signal(220);
 const showExtra = signal(false);
-const dockLayout = signal({
+const dockLayout = signal<DockAreaLayout>({
   center: {
     type: "split" as const,
     axis: "vertical" as const,
@@ -152,7 +152,7 @@ fn find_divider(
     for item in batches.iter().flat_map(|b| &b.items) {
         match item {
             MountItem::ViewProps { id, props }
-                if props.accessibility.role == nsh_core::AccessibilityRole::Adjustable =>
+                if props.accessibility.role == nsh_core::AccessibilityRole::Splitter =>
             {
                 handles.insert(*id);
             }

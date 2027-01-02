@@ -2310,6 +2310,7 @@
 		"each",
 		"children",
 		"keyExtractor",
+		"itemType",
 		"estimatedItemSize",
 		"stickyHeaderIndices",
 		"initialScrollIndex",
@@ -2743,6 +2744,46 @@
 	const NUMBER_KEY_GENERATIONS = 2 ** 21;
 	const { setTimeout: collectLater, clearTimeout: cancelCollect } = globalThis;
 	const pageNow = globalThis.performance.now.bind(globalThis.performance);
+	/**
+	* `JsHost::chunk_puller`: iterates `iterable` for Rust, or undefined when it
+	* is no async iterable. `pull(false)` gives the iterator's next result,
+	* `pull(true)` ends an iteration that began and is not over.
+	*/
+	function chunkPuller(iterable) {
+		let begin;
+		if (iterable?.[Symbol.asyncIterator] != null) begin = () => iterable[Symbol.asyncIterator]();
+		else if (globalThis.ReadableStream && iterable instanceof ReadableStream) begin = () => {
+			const reader = iterable.getReader();
+			return {
+				next: () => reader.read(),
+				return: () => reader.cancel()
+			};
+		};
+		else return void 0;
+		let iterator = null, started = false;
+		return async (end) => {
+			if (end) {
+				const left = iterator;
+				iterator = null;
+				try {
+					await left?.return?.();
+				} catch {}
+				return;
+			}
+			if (!started) {
+				started = true;
+				iterator = begin();
+			}
+			try {
+				const result = await iterator.next();
+				if (result?.done) iterator = null;
+				return result;
+			} catch (error) {
+				iterator = null;
+				throw error;
+			}
+		};
+	}
 	var Values = class {
 		constructor() {
 			this.slots = [
@@ -3050,6 +3091,29 @@
 			const decoder = new TextDecoder();
 			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0);
 			const text = (ptr, length) => decoder.decode(bytes(ptr, length));
+			const names = /* @__PURE__ */ new Map();
+			let heap = /* @__PURE__ */ new Uint8Array(0);
+			const fieldName = (ptr, length) => {
+				const known = names.get(ptr);
+				if (known !== void 0 && known.length === length) {
+					const { buffer } = memory();
+					if (heap.buffer !== buffer) heap = new Uint8Array(buffer);
+					let i = 0;
+					while (i < length && heap[ptr + i] === known.charCodeAt(i)) i++;
+					if (i === length) return known;
+				}
+				const name = text(ptr, length);
+				if (length <= 32 && name.length === length) {
+					if (names.size === 1024) names.clear();
+					names.set(ptr, name);
+				}
+				return name;
+			};
+			let words = /* @__PURE__ */ new Uint32Array(0);
+			const u32s = () => {
+				const { buffer } = memory();
+				return words.buffer === buffer ? words : words = new Uint32Array(buffer);
+			};
 			let scratch = /* @__PURE__ */ new Uint8Array(1024), view = new DataView(scratch.buffer);
 			let packed = -1, packedMode = 0, packedLength = 0, packing = false;
 			let jsonHandle = -1, jsonBytes = null, jsonEncoding = false;
@@ -3135,6 +3199,34 @@
 				view.setUint32(0, count, true);
 				return at;
 			};
+			const drop = (id) => {
+				if (id !== 4294967295) this.release(id);
+			};
+			const takeItems = (to, at, count) => {
+				const out = to === 0 ? [] : this.get(to), ids = u32s(), end = at + count;
+				try {
+					for (; at < end; at++) {
+						out.push(this.get(ids[at]));
+						this.release(ids[at]);
+					}
+				} finally {
+					for (; at < end; at++) drop(ids[at]);
+				}
+				return to === 0 ? this.put(out) : 0;
+			};
+			const takeArguments = (a, b, c, count) => {
+				try {
+					return this.put(count === 1 ? [this.get(a)] : count === 2 ? [this.get(a), this.get(b)] : [
+						this.get(a),
+						this.get(b),
+						this.get(c)
+					]);
+				} finally {
+					drop(a);
+					drop(b);
+					drop(c);
+				}
+			};
 			return { value: (op, a, b, c, number) => {
 				a >>>= 0;
 				b >>>= 0;
@@ -3153,7 +3245,11 @@
 							return typeof v === "object" ? 7 : typeof v === "bigint" ? 9 : 8;
 						}
 						case 1: return typeof this.get(a) === "boolean" ? Number(this.get(a)) : NaN;
-						case 2: return typeof this.get(a) === "number" ? this.get(a) : NaN;
+						case 2: {
+							const v = this.get(a);
+							if (typeof v !== "number") return NaN;
+							return b !== 0 ? v === v ? 1 : 2 : v === v ? v : EXCEPTION;
+						}
 						case 3: {
 							const v = this.get(a);
 							return typeof v === "string" ? v.length : NaN;
@@ -3161,8 +3257,10 @@
 						case 4: {
 							const v = this.get(a);
 							if (typeof v !== "string") return NaN;
-							const to = bytes(b, c), n = v.length;
-							if (n <= 32 && n <= c) {
+							const n = v.length;
+							if (n > c) return -n;
+							const to = bytes(b, c);
+							if (n <= 32) {
 								let i = 0;
 								for (let code; i < n && (code = v.charCodeAt(i)) < 128; i++) to[i] = code;
 								if (i === n) return n;
@@ -3176,7 +3274,7 @@
 							return 0;
 						case 7: return Array.isArray(this.get(a)) ? this.get(a).length : NaN;
 						case 8: return this.put(this.get(a)[b]);
-						case 9: return this.put(this.get(a)?.[text(b, c)]);
+						case 9: return this.put(this.get(a)?.[number ? fieldName(b, c) : text(b, c)]);
 						case 10: return this.put(Object.keys(this.get(a)));
 						case 11: try {
 							return Date.prototype.getTime.call(this.get(a));
@@ -3203,14 +3301,8 @@
 						case 18: return this.put(number);
 						case 19: return this.put(text(b, c));
 						case 20: return this.put(bytes(b, c).slice());
-						case 21: {
-							const ids = new Uint32Array(memory().buffer, b, c).slice();
-							try {
-								return this.put(Array.from(ids, (id) => this.get(id)));
-							} finally {
-								for (const id of ids) if (id !== 4294967295) this.release(id);
-							}
-						}
+						case 21: return c === 0 ? this.put([]) : takeItems(a, b >>> 2, c);
+						case 22: return takeArguments(a, b, c, number);
 						case 23: return this.put({});
 						case 24:
 							Object.defineProperty(this.get(a), this.get(b), {
@@ -3304,6 +3396,7 @@
 						case 51: return this.put(new Blob([this.get(a)], { type: this.get(b) }));
 						case 52: return this.put(this.rustSignal(this.get(a)));
 						case 43: return this.put(String(this.get(a)));
+						case 59: return this.put(chunkPuller(this.get(a)));
 						case 45: return Number(this.hasError);
 						case 46:
 							this.edges?.push([
@@ -4408,9 +4501,10 @@
 				"onNativeEvent",
 				true
 			]);
-			if (spec.events.some((name) => handler(name) in props)) {
-				write(316, [node, true]);
-				reactive.cleanup(() => write(316, [node, false]));
+			const heard = spec.events.reduce((bits, name, at) => handler(name) in props ? bits | 1 << Math.min(at, 15) : bits, 0);
+			if (heard) {
+				write(316, [node, heard]);
+				reactive.cleanup(() => write(316, [node, 0]));
 			}
 			const disposeRender = (entry) => {
 				write(306, [node, entry.holder]);
@@ -4545,23 +4639,33 @@
 					if (typeof render !== "function") return;
 					return reactive.root((dispose) => {
 						const signal = typeof func === "function" ? reactive.signal(value) : void 0;
-						const holder = dom.rt.element(isInline ? "text" : "view");
-						dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
+						const newHolder = () => {
+							const holder = dom.rt.element(isInline ? "text" : "view");
+							dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
+							return holder;
+						};
+						const place = (holder, value) => {
+							dom.rt.append(current.node, holder);
+							let entries = current.renders.get(prop);
+							if (!entries) current.renders.set(prop, entries = /* @__PURE__ */ new Map());
+							entries.set(key, {
+								holder,
+								dispose,
+								value,
+								inline: isInline
+							});
+						};
+						const holder = newHolder();
 						try {
 							dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value)));
-							dom.rt.append(current.node, holder);
+							place(holder, signal);
 						} catch (error) {
 							dispose();
+							try {
+								place(newHolder());
+							} catch {}
 							throw error;
 						}
-						let entries = current.renders.get(prop);
-						if (!entries) current.renders.set(prop, entries = /* @__PURE__ */ new Map());
-						entries.set(key, {
-							holder,
-							dispose,
-							value: signal,
-							inline: isInline
-						});
 					});
 				}));
 			},
@@ -5939,6 +6043,7 @@
 						"backdropStyle",
 						"backdropClass",
 						"backdropTestID",
+						"backdropMacos",
 						"open",
 						"animation",
 						"onOpen",
@@ -5998,31 +6103,33 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/keymap.js
-	const ACTION_IDS = 4026531840;
+	const ACTION_IDS = 1 << 30;
 	function createKeymap(invoke, reactive, dom, platform, wake, hot) {
-		let next = 1, entries = [], nextHandler = 1, actionKeys = [];
-		const actions = /* @__PURE__ */ new Map(), handlers = [];
-		const call = (op, args) => {
+		let next = 1, entries = [], handlers = [];
+		let made = false;
+		const call = (name, op, args) => {
 			try {
 				const result = invoke(op, args);
 				wake();
 				return result;
 			} catch (error) {
-				throw new TypeError(error.message);
+				throw new TypeError(`keymap.${name}: ${error.message}`);
 			}
 		};
-		const send = (list) => {
-			const keys = [...actions.values()].filter((b) => b.context == null && b.name != null && handlers.some((h) => h.name === b.name)).map((b) => b.text);
-			const table = keys.map((text, i) => [
-				text,
-				ACTION_IDS + i,
-				void 0,
-				false,
-				false,
-				false,
-				false
+		const label = (name, text) => call(name, 450, [String(text), !!platform.appleKeyboard]);
+		const actions = (name, op, a, b, c) => {
+			const result = call(name, op, [
+				a,
+				b,
+				c,
+				!!platform.appleKeyboard,
+				made
 			]);
-			const result = call(451, [[...table, ...list.map((e) => [
+			made = true;
+			return result;
+		};
+		const send = (name, list, named = handlers) => {
+			const rows = list.map((e) => [
 				e.text,
 				e.id,
 				e.when,
@@ -6030,9 +6137,9 @@
 				e.passThrough,
 				e.forFocus,
 				e.overFocused
-			])], !!platform.appleKeyboard]);
-			actionKeys = keys;
-			return result;
+			]);
+			if (named.length) actions(name, 455, named.map((h) => h.name), rows);
+			else call(name, 451, [rows, !!platform.appleKeyboard]);
 		};
 		const undo = (remove) => {
 			if (reactive.getOwner()) reactive.cleanup(remove);
@@ -6040,12 +6147,10 @@
 		};
 		dom.rootProp("onKeyCommand", (id) => {
 			if (id >= ACTION_IDS) {
-				const keystroke = actionKeys[id - ACTION_IDS];
-				const action = [...actions.values()].find((b) => b.context == null && b.text === keystroke)?.name;
-				const handler = [...handlers].reverse().find((h) => h.name === action);
-				if (handler) handler.handler({
+				const [action, args, keystroke] = actions("onAction", 456, id - ACTION_IDS) ?? [];
+				handlers.findLast((h) => h.name === action)?.handler({
 					action,
-					args: void 0,
+					args,
 					keystroke
 				});
 				return;
@@ -6055,29 +6160,14 @@
 		});
 		return {
 			label(text) {
-				return call(450, [String(text), !!platform.appleKeyboard]);
+				return label("label", text);
 			},
 			bind(first, handler, options) {
 				if ((first === null || typeof first !== "object") && (typeof handler === "string" || handler === null)) {
-					if (first == null) throw new TypeError("keymap.bind: expected a keystroke or object of handlers");
-					if (handler === "") throw new TypeError("keymap.bind: an action name cannot be empty");
-					if (options != null && typeof options !== "object") throw new TypeError("keymap.bind: options must be an object");
-					const text = String(first), context = options?.context == null ? void 0 : String(options.context);
-					const key = `${context ?? ""}\0${call(450, [text, !!platform.appleKeyboard])}`;
-					const before = actions.has(key), previous = actions.get(key);
-					actions.delete(key);
-					actions.set(key, {
-						text,
-						name: handler,
-						context
-					});
-					try {
-						send(entries);
-					} catch (error) {
-						actions.delete(key);
-						if (before) actions.set(key, previous);
-						throw error;
-					}
+					const context = options?.context;
+					actions("bind", 453, String(first), handler, context == null ? void 0 : String(context));
+					label("bind", first);
+					if (handlers.length) send("bind", entries);
 					return;
 				}
 				let pairs;
@@ -6107,13 +6197,13 @@
 					};
 				});
 				const updated = [...entries, ...added];
-				send(updated);
+				send("bind", updated);
 				entries = updated;
 				let removed = false;
 				const unbind = () => {
 					if (removed) return;
 					const remaining = entries.filter((entry) => !added.includes(entry));
-					send(remaining);
+					send("bind", remaining);
 					entries = remaining;
 					removed = true;
 					hot?.forgetUndo(unbind);
@@ -6121,22 +6211,26 @@
 				undo(unbind);
 				return unbind;
 			},
+			load(table) {
+				actions("load", 452, typeof table === "string" ? table : String(JSON.stringify(table)));
+				if (handlers.length) send("load", entries);
+			},
+			keystrokesFor(name) {
+				return actions("keystrokesFor", 454, String(name));
+			},
 			onAction(name, handler) {
-				if (typeof name !== "string" || name === "") throw new TypeError("keymap.onAction: expected an action name");
 				if (typeof handler !== "function") throw new TypeError("keymap.onAction: the handler is not a function");
 				const entry = {
-					id: nextHandler++,
-					name,
+					name: String(name),
 					handler
-				};
-				handlers.push(entry);
-				send(entries);
-				let removed = false;
+				}, added = [...handlers, entry];
+				send("onAction", entries, added);
+				handlers = added;
 				const remove = () => {
-					if (removed) return;
-					handlers.splice(handlers.indexOf(entry), 1);
-					send(entries);
-					removed = true;
+					const remaining = handlers.filter((h) => h !== entry);
+					if (remaining.length === handlers.length) return;
+					send("onAction", entries, remaining);
+					handlers = remaining;
 					hot?.forgetUndo(remove);
 				};
 				undo(remove);
@@ -6315,6 +6409,11 @@
 				setTheme(theme) {
 					write(406, [theme]);
 					tokens.update((value) => value + 1);
+				},
+				setSnapToWindowMargin(points) {
+					if (!Number.isFinite(points) || points < 0) throw new TypeError("setSnapToWindowMargin: expected a number of points, 0 or more");
+					dom.rootProp("snapToWindowMargin", points);
+					wake();
 				}
 			},
 			insets,
@@ -6396,44 +6495,180 @@
 	* the app has, `setLocale`, and `addTranslations`. The engine gets
 	* them too (ops 407, 408 and 409), for the core's components and the language
 	* it reports. The browser's own `Intl` formats every language, so the
-	* bundle's language data stays unused here. */
-	function createI18n(reactive, invoke, env, wake) {
+	* bundle's language data stays unused here.
+	*
+	* A published page has each language's texts in a file of its own
+	* (`nsh package --target web`): the bundle names the languages only
+	* (`locales`), and `apart` (the player's `locales`) has the files the page
+	* fetched before the app started (`tables`, by language), fetches another one
+	* (`load`) when the app first needs it, and hears what `setLocale` chose
+	* (`chosen`). A file is `{ [locale]: texts }`: its language's texts, and those
+	* of the languages it falls back to that it has none of its own for. */
+	function createI18n(reactive, invoke, env, wake = () => {}, apart) {
 		const write = (op, args) => {
 			const result = invoke(op, args);
 			wake();
 			return result;
 		};
 		let translations = Object.create(null);
+		/** The languages with a file, those whose file is here, and the requests of others. */
+		let files = [];
+		/** The languages the app has: those with a file, and those of `translations`. An object, as a `Set` takes longer
+		* to look up a tag that was just put together. */
+		let languages = Object.create(null);
+		const here = /* @__PURE__ */ new Set(), loads = /* @__PURE__ */ new Map();
+		/** What the app added itself: a file that comes later leaves it as it is. */
+		const added = Object.create(null);
+		/** The locale the texts on screen are in, which stay while another one's file is on its way. */
+		let last = "en";
 		const version = reactive.signal(0);
-		/** `key`'s text in `locale`, each shorter tag, then English. */
-		const lookup = (locale, key) => {
-			for (let tag = locale; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") {
-				const table = Object.hasOwn(translations, tag) ? translations[tag] : void 0;
-				const text = table && Object.hasOwn(table, key) ? table[key] : void 0;
-				if (typeof text === "string") return text;
+		/** `tag`, or the longest shorter tag of it, that `known` has. */
+		const match = (tag, known) => {
+			for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") if (known(tag)) return tag;
+		};
+		const hasFile = (tag) => files.includes(tag);
+		/** `tag`, or the longest shorter tag of it, that the app has. */
+		const known = (tag) => {
+			while (!Object.hasOwn(languages, tag)) {
+				const end = tag.lastIndexOf("-");
+				if (end <= 0) return void 0;
+				tag = tag.slice(0, end);
 			}
-			const en = Object.hasOwn(translations, "en") ? translations.en : void 0;
-			return locale === "en" ? void 0 : en && Object.hasOwn(en, key) ? en[key] : void 0;
+			return tag || void 0;
 		};
-		/** Whether the translations have `tag` or a shorter tag of it. */
-		const has = (tag) => {
-			for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") if (Object.hasOwn(translations, tag)) return true;
-			return false;
+		/** The file with the texts of `locale`: its language's, or English's for a language the app has none of. */
+		const fileOf = (locale) => match(locale, hasFile) ?? match("en", hasFile);
+		/** Asks for `file`, unless it is here or on its way: once, and again a while after a failure. */
+		const ask = (file) => {
+			if (file !== void 0 && !here.has(file) && !loads.has(file)) loads.set(file, apart.load(file).then((tables) => {
+				here.add(file);
+				add(fromFile(tables));
+			}).catch((error) => {
+				console.warn(`[nsh] translations of ${file}: ${error?.message ?? error}`);
+				setTimeout(() => {
+					loads.delete(file);
+					version.update((value) => value + 1);
+				}, 3e3);
+			}));
 		};
-		/** The first of the user's preferred languages the app has, else the locale. */
-		const shown = () => env.api.localeSettings().languages.find(has) ?? env.api.locale();
+		/** The entries of a file, with what the app added to them over its texts. */
+		const fromFile = (tables) => Object.entries(tables).map(([locale, table]) => [locale, Object.assign(texts(table), added[locale])]);
+		const texts = (table) => {
+			const out = Object.create(null);
+			for (const [key, value] of Object.entries(table ?? {})) if (typeof value === "string") out[key] = value;
+			return out;
+		};
+		/** `into` and the `[locale, texts]` of `entries`, whose texts win. Tables are never changed, so one that is the
+		* first of its locale is taken as it is. */
+		const merged = (into, entries) => {
+			const next = Object.assign(Object.create(null), into);
+			for (const [locale, table] of entries) next[locale] = next[locale] ? Object.assign(Object.create(null), next[locale], table) : table;
+			return next;
+		};
+		/** Adds the `[locale, texts]` of `entries` to the translations. */
+		const add = (entries) => {
+			translations = merged(translations, entries);
+			for (const [locale] of entries) languages[locale] = true;
+			forget();
+			version.update((value) => value + 1);
+			write(409, [JSON.stringify(merged({}, entries))]);
+		};
+		/** The languages the first one the app has was found in, and that one. */
+		let shownFrom = null, shownTag;
+		/** The first of the user's preferred languages the app has, else the locale. Each call reads the languages,
+		* for a view to follow them. */
+		const shown = () => {
+			const preferred = env.api.localeSettings().languages;
+			if (preferred !== shownFrom) {
+				shownTag = preferred.find((tag) => known(tag) !== void 0);
+				shownFrom = preferred;
+			}
+			return shownTag ?? env.api.locale();
+		};
+		/** By language the app has, and `""` for the others, the tables to look a key up in, in their order: its own, those
+		* of its shorter tags, then English's. `null` while its file or English's is not here, which `ways` has then. Another
+		* locale has those of the longest tag of it that the app has (`known`): `{ locale }` can name any, so none is kept
+		* but the last one asked for (`planned`), with its language and `plan`. */
+		const plans = /* @__PURE__ */ new Map(), ways = /* @__PURE__ */ new Map();
+		let planned, language, plan;
+		const forget = () => {
+			plans.clear();
+			ways.clear();
+			planned = void 0;
+			shownFrom = null;
+		};
+		/** The tables of `tag` and its shorter tags, without English's for another language. */
+		const own = (tag) => {
+			const tables = [];
+			for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") if (Object.hasOwn(translations, tag)) tables.push(translations[tag]);
+			return tables;
+		};
+		const withEnglish = (tables) => {
+			if (Object.hasOwn(translations, "en") && !tables.includes(translations.en)) tables.push(translations.en);
+			return tables;
+		};
+		const find = (tables, key) => {
+			let text;
+			for (let i = 0; i < tables.length && text === void 0; i++) text = tables[i][key];
+			return text;
+		};
+		const tablesFor = (locale) => {
+			if (locale === planned) return plan;
+			language = known(locale) ?? "";
+			plan = plans.get(language);
+			if (plan === void 0) {
+				const file = files.length ? fileOf(language) : void 0;
+				plans.set(language, plan = file !== void 0 && !here.has(file) ? null : withEnglish(own(language)));
+			}
+			planned = locale;
+			return plan;
+		};
+		/** `t` while the file of `locale` (`tablesFor` was called for it), or English's, is not here. */
+		const wait = (locale, asked, key) => {
+			let way = ways.get(language);
+			if (way === void 0) ways.set(language, way = {
+				tables: own(language),
+				file: match(language, hasFile),
+				from: void 0,
+				before: null
+			});
+			let text = find(way.tables, key);
+			if (text !== void 0 && way.file === void 0) {
+				if (asked === void 0) last = locale;
+				return text;
+			}
+			ask(way.file ?? fileOf("en"));
+			if (text === void 0) {
+				if (way.from !== last) {
+					way.from = last;
+					way.before = withEnglish(own(last));
+				}
+				text = find(way.before, key);
+			}
+			return text;
+		};
 		return {
 			api: {
 				t(key, options) {
 					key = String(key);
 					version();
-					const { locale = shown(), ...args } = options && typeof options === "object" ? options : {};
-					const text = lookup(String(locale), key);
+					let asked, args;
+					if (options && typeof options === "object") ({locale: asked, ...args} = options);
+					const locale = asked === void 0 ? shown() : String(asked);
+					const tables = tablesFor(locale);
+					let text;
+					if (tables === null) text = wait(locale, asked, key);
+					else {
+						if (asked === void 0) last = locale;
+						text = find(tables, key);
+					}
 					if (text === void 0) return `${locale}.${key}`;
+					if (args === void 0 || !text.includes("%{")) return text;
 					return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
 				},
 				setLocale(locale) {
 					if (locale == null) {
+						if (files.length) apart.chosen(null);
 						write(408, [null]);
 						return;
 					}
@@ -6444,12 +6679,16 @@
 						tag = void 0;
 					}
 					if (typeof locale !== "string" || !tag) throw new RangeError("setLocale: expected a BCP 47 language tag (\"zh-CN\") or null");
+					if (files.length) {
+						ask(fileOf(tag));
+						apart.chosen(tag);
+					}
 					env.showLocale(tag);
 					write(408, [tag]);
 				},
 				availableLocales: () => {
 					version();
-					return Object.keys(translations).sort();
+					return Object.keys(languages).sort();
 				},
 				addTranslations(map) {
 					if (!map || typeof map !== "object" || Array.isArray(map)) throw new TypeError("addTranslations: expected an object of { [locale]: { [key]: string } }");
@@ -6464,38 +6703,43 @@
 						entries.push([locale, texts]);
 					}
 					if (!entries.length) return;
-					const next = Object.create(null);
-					for (const [locale, table] of Object.entries(translations)) next[locale] = table;
-					const added = Object.create(null);
-					for (const [locale, texts] of entries) {
-						const merged = Object.create(null);
-						if (Object.hasOwn(next, locale)) Object.assign(merged, next[locale]);
-						Object.assign(merged, texts);
-						next[locale] = merged;
-						added[locale] = texts;
-					}
-					translations = next;
-					version.update((value) => value + 1);
-					write(409, [JSON.stringify(added)]);
+					if (files.length) Object.assign(added, merged(added, entries));
+					add(entries);
 				}
 			},
 			setup(json) {
 				let parsed;
 				try {
-					parsed = JSON.parse(json).translations ?? {};
+					parsed = JSON.parse(json);
 				} catch {
 					return;
 				}
-				const next = Object.create(null);
-				for (const [locale, table] of Object.entries(parsed)) {
-					if (!table || typeof table !== "object") continue;
-					const texts = Object.create(null);
-					for (const [key, value] of Object.entries(table)) if (typeof value === "string") texts[key] = value;
-					next[locale] = texts;
+				if (Array.isArray(parsed.locales) && apart) {
+					files = parsed.locales;
+					translations = Object.create(null);
+					for (const [file, tables] of Object.entries(apart.tables)) {
+						here.add(file);
+						translations = merged(translations, fromFile(tables));
+					}
+					languages = Object.create(null);
+					for (const tag of [...files, ...Object.keys(translations)]) languages[tag] = true;
+					forget();
+					last = shown();
+				} else {
+					const next = Object.create(null);
+					languages = Object.create(null);
+					for (const [locale, table] of Object.entries(parsed.translations ?? {})) {
+						if (!table || typeof table !== "object") continue;
+						const texts = Object.create(null);
+						for (const [key, value] of Object.entries(table)) if (typeof value === "string") texts[key] = value;
+						next[locale] = texts;
+						languages[locale] = true;
+					}
+					translations = next;
+					forget();
 				}
-				translations = next;
 				version.update((value) => value + 1);
-				write(407, [json]);
+				write(407, [files.length ? JSON.stringify({ translations: merged(translations, files.filter((file) => !translations[file]).map((file) => [file, {}])) }) : json]);
 			}
 		};
 	}
@@ -7361,6 +7605,9 @@
 			displays: () => [],
 			Menu: {
 				setApplicationMenu() {},
+				setDockMenu() {},
+				setMenuBar() {},
+				perform() {},
 				popup: () => Promise.resolve()
 			},
 			Tray: { set() {} },
@@ -7370,6 +7617,12 @@
 				unregisterAll() {}
 			}
 		});
+		const childless = /* @__PURE__ */ new Set([
+			"webview",
+			"video",
+			"screeneffect",
+			"screentransition"
+		]);
 		for (const [name, tag] of Object.entries({
 			View: "view",
 			Text: "text",
@@ -7378,12 +7631,16 @@
 			Image: "image",
 			WebView: "webview",
 			Video: "video",
-			Shader: "shader"
+			Shader: "shader",
+			ShaderEffect: "shadereffect",
+			ShaderTransition: "shadertransition",
+			ScreenEffect: "screeneffect",
+			ScreenTransition: "screentransition"
 		})) {
 			const Component = (props) => {
 				const node = dom.rt.element(tag);
 				dom.rt.spread(node, props);
-				if ("children" in props) dom.rt.insert(node, () => props.children);
+				if ("children" in props && !childless.has(tag)) dom.rt.insert(node, () => props.children);
 				return node;
 			};
 			nsh[name] = Object.assign(Component, nsh[name]);
@@ -7434,6 +7691,24 @@
 		};
 		const mobile = modules.exports.get("nsh/mobile") ?? {};
 		mobile.InputAccessoryView = () => null;
+		mobile.setSupportedOrientations = (orientations) => {
+			const names = [
+				"portrait",
+				"portrait-upside-down",
+				"landscape",
+				"landscape-left",
+				"landscape-right"
+			];
+			if (!Array.isArray(orientations) || ![...orientations].every((name) => names.includes(name))) throw new TypeError("setSupportedOrientations: expected a list of orientation names");
+		};
+		mobile.Icon = (props) => {
+			const icon = {};
+			for (const key of ["svg", "symbol"]) {
+				const value = props?.[key];
+				if (typeof value === "string") icon[key] = value;
+			}
+			return icon;
+		};
 		modules.exports.set("nsh/mobile", mobile);
 		const base = modules.exports.get("nsh/base");
 		if (base) base.Input = (props) => {

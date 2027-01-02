@@ -3,9 +3,10 @@
 The Rust workflows run only when the crates they build change, listed one by
 one in their `paths` (or, for a workflow that runs on every pull request
 because its job is required, in the list of its `dorny/paths-filter` step). A crate they build (directly or through a path
-dependency, dev-dependencies included) that is missing from the list would
-let a change through untested, so this compares the lists with the
-workspace's dependency graph (`cargo metadata --no-deps`, no download).
+dependency) that is missing from the list would let a change through
+untested, so this compares the lists with the workspace's dependency graph
+(`cargo metadata --no-deps`, no download). Dev-dependencies count only for the
+packages a workflow names: Cargo builds none for the crates those depend on.
 
     python3 .github/ci/paths.py          # check
     python3 .github/ci/paths.py --print  # the `paths` each workflow needs
@@ -24,6 +25,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 # What each workflow builds and tests (its `-p` packages), and the files
 # outside those crates it reads (tests' fixtures, `include_bytes!`).
+# `"tests": False`: it builds the packages without their tests, so without
+# their dev-dependencies.
 WORKFLOWS = {
     "website.yml": {
         "packages": ["nsh-platform-web", "nsh-bundler", "nsh-cli", "xtask"],
@@ -46,7 +49,7 @@ WORKFLOWS = {
     "core.yml": {
         "packages": [
             "nsh-core", "nsh-macros", "nsh-js", "nsh-engine",
-            "nsh-bundler", "nsh-package", "nsh-updater", "nsh-base", "nsh-testing",
+            "nsh-bundler", "nsh-package", "nsh-base", "nsh-testing",
             "compat-app-dirs", "compat-generic-maps", "compat-tagged-enum",
         ],
         # The fonts nsh-core's, nsh-macros', nsh-bundler's and nsh-engine's
@@ -56,11 +59,17 @@ WORKFLOWS = {
             "tests/compat/cases/layout/fonts/**",
             # nsh-core's test of Android's event codes.
             "crates/nsh-platform-android/java/com/longbridge/nsh/Native.java",
+            # nsh-js's test of what the browser runtime has to export.
+            "crates/nsh-platform-web/tests/native-exports.txt",
         ],
+        # A dev-dependency of the engine, the crate of examples/rust-exports,
+        # brings the backend of the system Core runs on.
+        "target_os": "linux",
     },
     "compat.yml": {
         # `nsh build` builds the apps, nsh-compat's checks link the rest.
         "packages": ["nsh-cli", "nsh-core", "nsh-js", "nsh-base", "nsh-engine"],
+        "tests": False,
         # The apps it builds and runs.
         "files": [
             "tests/compat/**", "examples/counter/**", "examples/desktop/**",
@@ -90,8 +99,9 @@ WORKFLOWS = {
         # Pull requests run it only when packaging or the runners change.
         "pull_request": [
             "crates/nsh-cli/src/package.rs", "crates/nsh-cli/src/msix.rs",
-            "crates/nsh-cli/src/windows.rs", "crates/nsh-cli/src/linux_store.rs",
-            "crates/nsh-cli/src/runtime.rs", "crates/nsh-cli/src/rust_app.rs",
+            "crates/nsh-cli/src/windows.rs", "crates/nsh-cli/src/windows/resources.rs",
+            "crates/nsh-cli/src/windows.manifest", "crates/nsh-cli/src/linux_store.rs",
+            "crates/nsh-cli/src/runtime.rs", "crates/nsh-cli/src/rust_app/**",
             "crates/nsh-cli/src/native_features.rs", "crates/nsh-package/**",
             "crates/nsh-linux-app/**", "crates/nsh-windows-app/**", "examples/counter/**",
             "examples/gallery/icon.png",
@@ -116,11 +126,11 @@ WORKFLOWS = {
     },
     "rust-app.yml": {
         # The macOS check also tests nsh-platform-apple; every check tests
-        # nsh-extra with its modules on.
+        # nsh-extra with its modules on, and nsh-updater.
         "packages": [
             "gallery-native", "rust-exports-native", "post-editor-native", "tasks-rs",
             "nsh-cli", "nsh-platform-web", "nsh-platform-apple", "nsh-platform-ios",
-            "nsh-extra",
+            "nsh-extra", "nsh-updater",
         ],
         # `nsh test` runs the examples' tests; the web runtime's unit tests run
         # under Node's WASI.
@@ -138,7 +148,7 @@ ALWAYS = ["Cargo.toml", "Cargo.lock", ".cargo/**", "rust-toolchain.toml", ".gith
 
 def crates():
     """Workspace members: name -> (directory, the members it depends on, each with the
-    `cfg(...)` it is limited to, or None)."""
+    `cfg(...)` it is limited to, or None, and whether it is a dev-dependency)."""
     out = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
         cwd=ROOT, check=True, capture_output=True, text=True,
@@ -149,7 +159,7 @@ def crates():
         p["name"]: (
             pathlib.Path(p["manifest_path"]).parent.relative_to(ROOT).as_posix(),
             {
-                (d["name"], d.get("target"))
+                (d["name"], d.get("target"), d["kind"] == "dev")
                 for d in p["dependencies"] if d["name"] in members and d.get("path")
             },
         )
@@ -163,7 +173,11 @@ def needed(name, spec, graph):
         package = stack.pop()
         if package not in seen:
             seen.add(package)
-            stack.extend(d for d, target in graph[package][1] if builds(target, spec))
+            tested = package in spec["packages"] and spec.get("tests", True)
+            stack.extend(
+                d for d, target, dev in graph[package][1]
+                if (tested or not dev) and builds(target, spec)
+            )
     dirs = sorted(f"{graph[p][0]}/**" for p in seen)
     dirs = [d for d in dirs if not covered(d, spec["files"])]
     return dirs + spec["files"] + ALWAYS + [f".github/workflows/{name}"]

@@ -200,9 +200,34 @@ pub(crate) fn band(
             end_active(Points::ZERO);
         }
     };
+    // ARIA `aria-orientation` is the direction of the separator bar itself:
+    // a vertical bar separates horizontal panes, and a horizontal bar separates
+    // vertical panes.
+    let bar_orientation = match axis {
+        Axis::Horizontal => Axis::Vertical,
+        Axis::Vertical => Axis::Horizontal,
+    };
     let band = view()
         .group()
-        .role(AccessibilityRole::Adjustable)
+        // Assistive technologies cannot drag one kept to the pointer. A view
+        // without a role is nothing to them in a desktop's window; a terminal
+        // and Android know a handle by its role (Android with its direction,
+        // to keep a drag of it from the back gesture), so there it is hidden.
+        .map(|v| {
+            let pointer_only = use_context::<PointerOnly>().is_some();
+            if pointer_only && is_desktop() && cell.is_none() {
+                return v;
+            }
+            let v = v
+                .role(AccessibilityRole::Splitter)
+                .accessibility_orientation(Some(bar_orientation));
+            if pointer_only {
+                v.accessibility_elements_hidden(true)
+            } else {
+                v
+            }
+        })
+        .disabled(disabled)
         .map(|v| match axis {
             Axis::Horizontal => v.flex_row().w(extent).cursor(Cursor::ColResize),
             Axis::Vertical => v.flex_col().h(extent).cursor(Cursor::RowResize),
@@ -214,10 +239,9 @@ pub(crate) fn band(
         })
         // A terminal shows no pointer's shape, and its layout knows a
         // divider by its cursor: a disabled band stays one Cell there.
-        .style_when(
-            move || disabled.get() && cell.is_none(),
-            |s| s.cursor(Cursor::Default),
-        )
+        .when(cell.is_none(), |v| {
+            v.disabled_style(|s| s.cursor(Cursor::Default))
+        })
         .when(!is_desktop(), |v| {
             let slop = match axis {
                 Axis::Horizontal => Edges {
@@ -422,9 +446,10 @@ fn terminal_band(
 }
 
 /// Provided around a [`ResizeHandle`], it keeps the handle to the pointer:
-/// no stop of Tab in a terminal either (a table's column handles, which
-/// would otherwise put a stop per column after the table, as
-/// `gpui-component`'s table resizes with the mouse only).
+/// hidden from assistive technologies, and no stop of Tab in a terminal
+/// either (a table's column handles, which would otherwise put a stop per
+/// column after the table, as `gpui-component`'s table resizes with the
+/// mouse only).
 #[derive(Clone, Copy)]
 pub(crate) struct PointerOnly;
 
@@ -500,7 +525,7 @@ pub fn ResizeHandle(props: ResizeHandleProps, cx: Scope<ResizeHandleEvent>) -> i
     });
     // Its axis and edge are read once: they decide what it is.
     let (axis, edge) = (props.axis.get_untracked(), props.edge.get_untracked());
-    band(axis, edge, props.disabled, state, move |drag| {
+    let handle = band(axis, edge, props.disabled, state, move |drag| {
         cx.emit(match drag {
             Drag::Start => ResizeHandleEvent::DragStart,
             Drag::Move(by) => ResizeHandleEvent::DragMove(by),
@@ -508,46 +533,59 @@ pub fn ResizeHandle(props: ResizeHandleProps, cx: Scope<ResizeHandleEvent>) -> i
         })
     })
     .optional_label(props.accessibility_label)
-    .absolute()
-    .map(|v| match (edge, axis) {
-        (Some(HandleEdge::Trailing), Axis::Horizontal) => {
-            v.top(px(0.0)).bottom(px(0.0)).right(px(0.0))
-        }
-        (Some(HandleEdge::Leading), Axis::Horizontal) => {
-            v.top(px(0.0)).bottom(px(0.0)).left(px(0.0))
-        }
-        (Some(HandleEdge::Trailing), Axis::Vertical) => {
-            v.left(px(0.0)).right(px(0.0)).bottom(px(0.0))
-        }
-        (Some(HandleEdge::Leading), Axis::Vertical) => v.left(px(0.0)).right(px(0.0)).top(px(0.0)),
-        (None, Axis::Horizontal) => v.top(px(0.0)).bottom(px(0.0)).left(-straddle(axis)),
-        (None, Axis::Vertical) => v.left(px(0.0)).right(px(0.0)).top(-straddle(axis)),
-    })
-    .child(props.children)
-    .child(
-        // The band's line, where the thumb centers: at the edge the band
-        // hugs, or in its middle.
-        view()
-            .absolute()
-            .pointer_events(PointerEvents::None)
-            .map(|v| {
-                let at = match edge {
-                    Some(_) => px(0.0),
-                    None => HANDLE_PADDING,
-                };
-                match (edge, axis) {
-                    (Some(HandleEdge::Trailing), Axis::Horizontal) => v.right(at),
-                    (_, Axis::Horizontal) => v.left(at),
-                    (Some(HandleEdge::Trailing), Axis::Vertical) => v.bottom(at),
-                    (_, Axis::Vertical) => v.top(at),
-                }
-            })
-            .map(|v| match axis {
-                Axis::Horizontal => v.top(px(0.0)).bottom(px(0.0)).w(HANDLE_SIZE),
-                Axis::Vertical => v.left(px(0.0)).right(px(0.0)).h(HANDLE_SIZE),
-            })
-            .child(handle_thumb(axis, props.thumb_class, props.thumb_style)),
-    )
+    .child(props.children);
+    place_handle(handle, axis, edge, props.thumb_class, props.thumb_style)
+}
+
+pub(crate) fn place_handle(
+    handle: View,
+    axis: Axis,
+    edge: Option<HandleEdge>,
+    thumb_class: Prop<Option<SharedString>>,
+    thumb_style: Prop<Style>,
+) -> View {
+    handle
+        .absolute()
+        .map(|v| match (edge, axis) {
+            (Some(HandleEdge::Trailing), Axis::Horizontal) => {
+                v.top(px(0.0)).bottom(px(0.0)).right(px(0.0))
+            }
+            (Some(HandleEdge::Leading), Axis::Horizontal) => {
+                v.top(px(0.0)).bottom(px(0.0)).left(px(0.0))
+            }
+            (Some(HandleEdge::Trailing), Axis::Vertical) => {
+                v.left(px(0.0)).right(px(0.0)).bottom(px(0.0))
+            }
+            (Some(HandleEdge::Leading), Axis::Vertical) => {
+                v.left(px(0.0)).right(px(0.0)).top(px(0.0))
+            }
+            (None, Axis::Horizontal) => v.top(px(0.0)).bottom(px(0.0)).left(-straddle(axis)),
+            (None, Axis::Vertical) => v.left(px(0.0)).right(px(0.0)).top(-straddle(axis)),
+        })
+        .child(
+            // The band's line, where the thumb centers: at the edge the band
+            // hugs, or in its middle.
+            view()
+                .absolute()
+                .pointer_events(PointerEvents::None)
+                .map(|v| {
+                    let at = match edge {
+                        Some(_) => px(0.0),
+                        None => HANDLE_PADDING,
+                    };
+                    match (edge, axis) {
+                        (Some(HandleEdge::Trailing), Axis::Horizontal) => v.right(at),
+                        (_, Axis::Horizontal) => v.left(at),
+                        (Some(HandleEdge::Trailing), Axis::Vertical) => v.bottom(at),
+                        (_, Axis::Vertical) => v.top(at),
+                    }
+                })
+                .map(|v| match axis {
+                    Axis::Horizontal => v.top(px(0.0)).bottom(px(0.0)).w(HANDLE_SIZE),
+                    Axis::Vertical => v.left(px(0.0)).right(px(0.0)).h(HANDLE_SIZE),
+                })
+                .child(handle_thumb(axis, thumb_class, thumb_style)),
+        )
 }
 
 /// How far a straddling band reaches before the line it is centered on:

@@ -26,6 +26,7 @@ A Rust app runs from its directory, a TSX app names its entry:
 nsh run --target ios                                  # a Rust app
 nsh run --target ios --device "iPhone 16 Pro"
 nsh run App.tsx --target ios                          # a TSX app
+nsh run --target ios --silent                         # the simulator's window stays behind the app you use
 ```
 
 `nsh` uses a booted simulator, or boots the newest iPhone. For a Rust app it builds the app's own runner with your
@@ -61,9 +62,15 @@ impl ForeignNotificationHandler for Chats {
         }
     }
 
-    // The user pressed it, possibly starting the app.
+    // The user pressed it or one of its buttons, possibly starting the app.
     fn pressed(&self, notification: &ForeignNotification) {
-        open_chat(&notification.user_info["chat"]);
+        let chat = &notification.user_info["chat"];
+        match notification.action.as_deref() {
+            None => open_chat(chat),
+            Some("reply") => send(chat, notification.text.as_deref().unwrap_or_default()),
+            Some("read") => mark_read(chat),
+            Some(_) => {}
+        }
     }
 }
 
@@ -73,9 +80,12 @@ set_foreign_handler(Chats);
 `ForeignNotification` carries the request's `id`, the `thread_id` it is grouped in and its `userInfo` as JSON
 (`user_info`). The handler's methods run on the main thread, and `set_foreign_handler` panics elsewhere. There is one
 handler, so the app's crate owns it and passes notifications on to the modules it uses; a later call replaces it.
-Without a handler, these notifications show as the app's own do and their presses are dropped. Only a press of the
-notification itself is reported, not the actions of its category. An app that embeds NSH and has a notification center
-delegate of its own keeps every notification there. macOS works the same way.
+Without a handler, these notifications show as the app's own do and their presses wait for one. `action` is the
+identifier of the pressed action of its category (`UNNotificationAction`), `None` for the notification itself, and
+`text` what the user typed into an action that takes text. A dismissal is not reported. The system may start the app in
+the background for an action. On iOS NSH keeps it running there for up to 20 seconds, so a request `pressed` starts can
+finish. An app that embeds NSH and has a notification center delegate of its own keeps every notification there. macOS
+works the same way.
 
 An app that turns on `nsh-extra`'s [`push`](./nshm.md#push) feature has this handler set by that module once the
 standalone app launches, which passes the notifications to `Push.on` and to Rust code through
@@ -291,6 +301,8 @@ final class EmbedController: UIViewController {
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
         NshAppView.preferredStatusBarUpdateAnimation
     }
+    // A page or dialog with `systemBarsHidden` hides the home indicator too.
+    override var prefersHomeIndicatorAutoHidden: Bool { NshAppView.prefersHomeIndicatorAutoHidden }
 
     // Let the page shown decide the orientations (`supportedOrientations`).
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
@@ -336,7 +348,8 @@ The complete sample, a UIKit app that shows an NSH app below its own native head
 | `handle(_ name: String, _ handler:)` | Handles the app's calls (`host.call`) and posts (`host.post`) of `name` on the main thread: `{ data, reply in … }`, or an `async throws` function `{ data in … }` whose result answers the call. |
 | `removeHandler(_ name: String)` | Removes the handler of `name`: the app's calls of it fail at once. |
 | `static preferredStatusBarStyle`, `prefersStatusBarHidden`, `preferredStatusBarUpdateAnimation` | What the running apps asked for (their pages' and dialogs' `statusBar`, `nsh.json`'s default): return them from the hosting view controller's overrides. |
-| `static supportedInterfaceOrientations` | The orientations the page shown asked for (`NavPage`'s `supportedOrientations`): return it from the hosting view controller's override, its own when `nil`. |
+| `static prefersHomeIndicatorAutoHidden` | Whether a running app's page or dialog hides the system's bars ([`systemBarsHidden`](../modules/nsh-base.md#system-bars)): return it from the hosting view controller's override, or the home indicator stays. |
+| `static supportedInterfaceOrientations` | The orientations the page shown (`NavPage`'s `supportedOrientations`) or the app (`setSupportedOrientations`) asked for: return it from the hosting view controller's override, its own when `nil`. |
 
 > [!IMPORTANT]
 > `bundle.nshc` (bytecode) loads only from inside the app bundle. QuickJS does not validate bytecode, so bytecode from
@@ -570,7 +583,8 @@ try app.loadBundle(at: bundledURL)
 ```
 
 Run `nsh dev App.tsx` on your Mac. The simulator shares the Mac's network, so `127.0.0.1` reaches the server; a
-device uses the LAN address `nsh dev` prints (`devices on this network: ws://192.168.1.20:8790/ws`). Every save
+device uses the LAN address `nsh dev --server-only` prints, with its token
+(`devices on this network: ws://192.168.1.20:8790/ws?token=…`), which stays the same for the app. Every save
 updates the app in place, logs appear in the `nsh dev` terminal, and errors show over the app. See
 [Dev server and debugging](./dev-server-and-debugging.md).
 
@@ -583,9 +597,11 @@ updates the app in place, logs appear in the `nsh dev` terminal, and errors show
 - **Threads.** `NshAppView` is main-actor isolated. `NshTrust`, `NshPackage` and `NshComponentContext` are thread-safe.
   The JS engine runs on its own thread; the main thread never waits for it.
 - **Status bar.** The embedded app's pages and dialogs (`statusBar`) change what `NshAppView.preferredStatusBarStyle` and friends return;
-  the hosting view controller must forward them, as in the example above.
-- **Orientations.** A page's `supportedOrientations` changes what `NshAppView.supportedInterfaceOrientations` returns;
+  the hosting view controller must forward them, as in the example above. So it must `prefersHomeIndicatorAutoHidden`,
+  for `systemBarsHidden` to hide the home indicator. They go with the app when it stops.
+- **Orientations.** A page's `supportedOrientations` and the app's `setSupportedOrientations` change what `NshAppView.supportedInterfaceOrientations` returns;
   the hosting view controller forwards it, as in the example above, and the screen turns as its controllers allow.
+  When the app stops, what it and its pages asked for goes with it, and the controller's own orientations apply again.
 - **Safe area.** Apps use `safe_area()` in Rust, and `env(safe-area-inset-*)` in padding or
   `safeAreaInsets()` from [`nsh`](../modules/nsh.md#safe-area-and-keyboard) in TSX, as usual. An `NshAppView` placed below your own header gets the insets that apply to it, not the window's.
 - **Mac Catalyst.** The same framework works in Catalyst apps.

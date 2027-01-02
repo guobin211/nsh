@@ -178,22 +178,42 @@ fn imported_sets(natives: &[String]) -> Vec<String> {
 }
 
 /// The app's assets: `imported` (relative to the app's directory `root`,
-/// the bundle's `asset_root`) and the UI sets' ([`crate_assets`]).
-fn assets(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
-    sort_assets(
-        imported
-            .iter()
-            .map(|rel| Asset {
-                path: rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/"),
-                source: root.join(rel),
-                targets: Vec::new(),
-            })
-            .chain(crate_assets()),
-    )
+/// the bundle's `asset_root`, or an nshm's) and the UI sets'
+/// ([`crate_assets`]).
+fn assets(root: &Path, imported: &[PathBuf]) -> Result<Vec<Asset>, BuildError> {
+    let imported: Vec<Asset> = nsh_bundler::internal::asset_sources(root, imported)
+        .into_iter()
+        .map(|(path, source)| Asset {
+            path,
+            source,
+            targets: Vec::new(),
+        })
+        .collect();
+    let crates: Vec<Asset> = crate_assets().collect();
+    check_names(&imported, &crates)?;
+    Ok(sort_assets(imported.into_iter().chain(crates)))
+}
+
+/// Refuses a build in which the TSX of an nshm and its crate ship two files
+/// under one name (`@<package>/…`): one would show in place of the other.
+fn check_names(imported: &[Asset], crates: &[Asset]) -> Result<(), BuildError> {
+    for a in imported.iter().filter(|a| a.path.starts_with('@')) {
+        let Some(b) = crates.iter().find(|b| b.path == a.path) else {
+            continue;
+        };
+        let real = |asset: &Asset| {
+            dunce::canonicalize(&asset.source).unwrap_or_else(|_| asset.source.clone())
+        };
+        if real(a) != real(b) {
+            return Err(BuildError::other(anyhow::anyhow!(
+                "two files ship as `asset:/{}`: {} and {}; rename one",
+                a.path,
+                a.source.display(),
+                b.source.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Built {
@@ -343,7 +363,9 @@ pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildEr
         app: AppInfo::default(),
         asset_root_from: None,
         validate_output: false,
+        translations_apart: false,
         extension: None,
+        checker: crate::nshs::checker(),
     })?;
     Ok(bundle.native_use)
 }
@@ -371,6 +393,8 @@ fn compile_with(
     app: AppInfo,
 ) -> Result<Built, BuildError> {
     let start = Instant::now();
+    let translations_apart =
+        skip_bytecode && crate::web::translations_apart(entry).map_err(BuildError::other)?;
     let mut bundle = nsh_bundler::bundle(&BundleOptions {
         entry: entry.to_path_buf(),
         minify: release,
@@ -380,7 +404,9 @@ fn compile_with(
         app,
         asset_root_from: None,
         validate_output: skip_bytecode,
+        translations_apart,
         extension: None,
+        checker: crate::nshs::checker(),
     })?;
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);
     // Web packages execute JS source natively in the browser and never ship QuickJS bytecode.
@@ -425,13 +451,14 @@ fn compile_with(
             .collect();
         (bytecode, chunks)
     };
+    let shipped = assets(&bundle.asset_root, &bundle.assets)?;
     Ok(Built {
         code: bundle.code,
         bytecode,
         source_map: bundle.source_map,
         chunks,
         entry_imports: bundle.entry_imports,
-        assets: assets(&bundle.asset_root, &bundle.assets),
+        assets: shipped,
         asset_root: Some(bundle.asset_root),
         watch_files: bundle.watch_files,
         capabilities: bundle.capabilities,
@@ -453,7 +480,7 @@ pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle
     let start = Instant::now();
     let hot = nsh_bundler::bundle_hot(entry, &crate::ui_sets())?;
     let (code, source_map) = hot.script();
-    let built = hot_built(&hot, code, source_map, start.elapsed());
+    let built = hot_built(&hot, code, source_map, start.elapsed())?;
     Ok((built, hot))
 }
 
@@ -465,14 +492,14 @@ pub(crate) fn hot_built(
     code: String,
     source_map: Option<String>,
     elapsed: Duration,
-) -> Built {
-    Built {
+) -> Result<Built, BuildError> {
+    Ok(Built {
         code,
         bytecode: Vec::new(),
         source_map,
         chunks: Vec::new(),
         entry_imports: Vec::new(),
-        assets: assets(&hot.asset_root, &hot.assets),
+        assets: assets(&hot.asset_root, &hot.assets)?,
         asset_root: Some(hot.asset_root.clone()),
         watch_files: hot.watch_files.clone(),
         capabilities: hot.capabilities.clone(),
@@ -482,7 +509,7 @@ pub(crate) fn hot_built(
         entry_native_use: None,
         elapsed,
         rust_root: false,
-    }
+    })
 }
 
 /// The QuickJS bytecode of a development script ([`compile_hot`]'s `code`):
@@ -518,7 +545,7 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
     if built.rust_root {
         // No bundle; one left from a TSX entry would not be this app.
         for (name, _) in files.drain(..) {
-            let _ = fs::remove_file(out.join(name));
+            crate::output_dir::remove_file(out, &out.join(name))?;
         }
     }
     for chunk in &built.chunks {
@@ -529,8 +556,7 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
         files.push((format!("{stem}.nshc"), &chunk.bytecode[..]));
     }
     for (name, bytes) in files {
-        let path = out.join(name);
-        fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+        crate::output_dir::write(out, &out.join(name), bytes)?;
     }
     // The app's id, which names where it keeps its data, and the links it
     // claims (`Bundle::read`).
@@ -538,7 +564,8 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
     let id = crate::package::app_id(entry)?;
     let config = crate::package::read_config(&dunce::canonicalize(entry)?)?;
     let links = config.app_links();
-    fs::write(
+    crate::output_dir::write(
+        out,
         &app,
         crate::package::app_json(
             {
@@ -553,24 +580,17 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
             &links,
             config.window.as_ref(),
         ),
-    )
-    .with_context(|| format!("write {}", app.display()))?;
+    )?;
     let declared = out.join("capabilities.json");
     match built.capabilities_json() {
-        Some(json) => {
-            fs::write(&declared, json).with_context(|| format!("write {}", declared.display()))?
-        }
-        None => {
-            let _ = fs::remove_file(&declared);
-        }
+        Some(json) => crate::output_dir::write(out, &declared, json)?,
+        None => crate::output_dir::remove_file(out, &declared)?,
     }
     // Assets keep their paths: `asset:/img/a.png` -> `out/assets/img/a.png`.
     for asset in &built.assets {
         let dest = out.join("assets").join(&asset.path);
-        if let Some(dir) = dest.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
+        crate::output_dir::copy(&asset.source, out, &dest)
+            .with_context(|| format!("copy {}", asset.path))?;
     }
     let assets = match built.assets.len() {
         0 => String::new(),
@@ -586,8 +606,9 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
         ));
     } else {
         ui::done(format!(
-            "built {} into {} {}",
+            "built {}{} into {} {}",
             ui::path(entry),
+            crate::nshs::built_note(),
             ui::path(out),
             built.summary(&assets)
         ));
@@ -598,6 +619,28 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+
+    /// A file an nshm's TSX imports and one its crate ships (`assets!()`, for
+    /// every target or some) never stand in for each other.
+    #[test]
+    fn an_nshms_tsx_and_crate_ship_one_file_a_name() {
+        let asset = |path: &str, source: &str, targets: &[nsh_core::platform::Os]| super::Asset {
+            path: path.into(),
+            source: source.into(),
+            targets: targets.to_vec(),
+        };
+        let tsx = [asset("@acme-ui/logo.png", "/ui/logo.png", &[])];
+        for targets in [&[][..], &[nsh_core::platform::Os::Web]] {
+            let crates = [asset("@acme-ui/logo.png", "/ui/assets/logo.png", targets)];
+            let error = super::check_names(&tsx, &crates).unwrap_err().plain;
+            assert!(error.contains("`asset:/@acme-ui/logo.png`"), "{error}");
+        }
+        let others = [
+            asset("@acme-ui/logo.png", "/ui/logo.png", &[]),
+            asset("@acme-ui/mark.png", "/ui/assets/mark.png", &[]),
+        ];
+        assert!(super::check_names(&tsx, &others).is_ok());
+    }
 
     /// Separates development bundling, hot-script assembly and QuickJS compilation
     /// (which the hot update no longer waits for).
@@ -652,7 +695,8 @@ mod tests {
         let assets = super::assets(
             Path::new("/app"),
             &[PathBuf::from("img/a.png"), PathBuf::from("b.ttf")],
-        );
+        )
+        .unwrap();
         let paths: Vec<_> = assets
             .iter()
             .map(|a| (a.path.as_str(), a.source.clone()))

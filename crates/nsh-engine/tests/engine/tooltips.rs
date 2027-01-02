@@ -21,14 +21,14 @@ use crate::{ChannelSink, components::app_config};
 /// What every app here starts with: `Hint`, a tooltip that says which one
 /// of its name it is, and the signals the apps' timers write. `ticks() < 0`
 /// is always false: what a prop reads changes, not its value.
-const PRELUDE: &str = r#"import { mount, signal, Text, View } from "nsh";
-import { Button, Tooltip } from "nsh/base";
+const PRELUDE: &str = r#"import { type JSX, mount, signal, Text, View, type ViewProps } from "nsh";
+import { Button, type ButtonProps, Tooltip } from "nsh/base";
 
 const ticks = signal(0);
 const saves = signal(0);
 const on = signal(true);
-const built = {};
-function Hint(props) {
+const built: Record<string, number> = {};
+function Hint(props: { name: string; children?: JSX.Element }) {
   const nth = (built[props.name] = (built[props.name] ?? 0) + 1);
   return <Tooltip><Text>{`${props.name} ${nth}`}</Text>{props.children}</Tooltip>;
 }
@@ -104,17 +104,18 @@ impl Screen {
     /// The pointer comes to the view with testID `name`, as a desktop
     /// raises it.
     fn hover(&self, name: &str) {
-        self.pointer(name, EventKind::MouseEnter);
+        self.pointer(name, EventKind::MouseEnter, false);
     }
 
     /// The pointer leaves the view with testID `name`.
     fn leave(&self, name: &str) {
-        self.pointer(name, EventKind::MouseLeave);
+        self.pointer(name, EventKind::MouseLeave, false);
     }
 
-    fn pointer(&self, name: &str, kind: EventKind) {
+    fn pointer(&self, name: &str, kind: EventKind, at_rest: bool) {
         let at = point(px(1.0), px(1.0));
-        let mouse = MouseEvent::new(at, at, Modifiers::default(), None);
+        let mut mouse = MouseEvent::new(at, at, Modifiers::default(), None);
+        mouse.at_rest = at_rest;
         self.engine
             .control()
             .dispatch_event(self.named[name], kind, EventPayload::Mouse(mouse));
@@ -190,6 +191,25 @@ mount(() => (
     assert_eq!(screen.texts(), ["Ticking", "save 1"]);
 }
 
+/// The engine passes on the moves over a view every 8 ms, the latest of them.
+#[test]
+fn a_move_counts_when_a_modifier_key_comes_right_after_it() {
+    let mut screen = Screen::open(
+        r#"
+mount(() => (
+  <Button testID="save" tooltip={<Hint name="save" />}><Text>Save</Text></Button>
+));
+"#,
+    );
+    screen.pointer("save", EventKind::MouseMove, false);
+    // A scroll brings the button back under the pointer.
+    screen.pointer("save", EventKind::MouseEnter, true);
+    screen.pointer("save", EventKind::MouseMove, false);
+    screen.pointer("save", EventKind::MouseMove, true);
+    screen.wait(600);
+    assert_eq!(screen.texts(), ["Save", "save 1"]);
+}
+
 #[test]
 fn a_tooltip_given_on_a_condition_goes_and_comes_with_it() {
     let mut screen = Screen::open(
@@ -221,10 +241,10 @@ mount(() => (
 #[test]
 fn a_shown_tooltip_among_spread_props_stays_when_another_changes() {
     const APP: &str = r#"
-function ToolbarButton(props) {
+function ToolbarButton(props: ButtonProps) {
   return <Button {...props} />;
 }
-function Card(props) {
+function Card(props: ViewProps) {
   return <View {...props} />;
 }
 setTimeout(() => ticks.set(1), 1000);

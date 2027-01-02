@@ -11,9 +11,11 @@
 //! events, driving their scroll views and animations, timers. The
 //! Windows, GPUI, Linux and macOS backends use it.
 
+use std::cell::Cell;
+
 use crate::{
-    AuxClickButton, Bounds, EdgeInsets, EventKind, EventMask, GestureValues, NodeId, PanActivation,
-    Point, Points, ROOT_ID, Size, ViewKind,
+    AuxClickButton, Bounds, EdgeInsets, EventKind, EventMask, GestureValues, MouseButton, NodeId,
+    PanActivation, Point, Points, ROOT_ID, Size, TabAfter, ViewKind,
     geometry::{Radians, point},
     tailwind::state::{FOCUSED, HOVERED, PRESSED},
 };
@@ -92,6 +94,128 @@ pub struct AuxClickRelease<V> {
     pub target: V,
     /// Live listening views from the nearest live shared ancestor outward.
     pub listeners: Vec<V>,
+}
+
+/// The views that heard [`EventKind::MouseDown`], by the button that is still
+/// down: they hear its [`EventKind::MouseUp`] once, wherever it is released.
+///
+/// Empty, and never asked for a hit test, while no view has listened to
+/// `MouseDown` ([`Self::listens`]).
+#[derive(Debug, Clone)]
+pub struct MouseDownTracker<V> {
+    listens: bool,
+    held: Vec<Held<V>>,
+    at: Point<Points>,
+}
+
+/// A button that is down, for [`MouseDownTracker`].
+#[derive(Debug, Clone)]
+struct Held<V> {
+    button: MouseButton,
+    /// Innermost first.
+    views: Vec<V>,
+    /// They heard its release already ([`MouseDownTracker::lost`]).
+    told: bool,
+}
+
+impl<V> Default for MouseDownTracker<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> MouseDownTracker<V> {
+    /// An empty tracker nothing listens to.
+    pub const fn new() -> Self {
+        Self {
+            listens: false,
+            held: Vec::new(),
+            at: point(Points::ZERO, Points::ZERO),
+        }
+    }
+
+    /// A view's `events` changed.
+    pub fn events_changed(&mut self, events: EventMask) {
+        self.listens |= events.contains(EventKind::MouseDown);
+    }
+
+    /// Whether a view has listened to `MouseDown` since the app started.
+    pub const fn listens(&self) -> bool {
+        self.listens
+    }
+
+    /// `views` (innermost first) heard `button` go down at `at`. Take what
+    /// an unseen release left first ([`Self::lost`]).
+    pub fn press(&mut self, button: MouseButton, at: Point<Points>, views: Vec<V>) {
+        self.held.retain(|held| held.button != button);
+        self.at = at;
+        if !views.is_empty() {
+            let told = false;
+            self.held.push(Held {
+                button,
+                views,
+                told,
+            });
+        }
+    }
+
+    /// Whether a view still waits for the release of `button`.
+    pub fn holds(&self, button: MouseButton) -> bool {
+        self.held
+            .iter()
+            .any(|held| !held.told && held.button == button)
+    }
+
+    /// Where the last button went down, for a release nobody saw.
+    pub const fn pressed_at(&self) -> Point<Points> {
+        self.at
+    }
+
+    /// `button` went up with the mouse over `over` (innermost first): the
+    /// views to tell, those that heard it go down and are not under the
+    /// mouse first. One told already ([`Self::lost`]) is left out.
+    pub fn release(&mut self, button: MouseButton, mut over: Vec<V>) -> Vec<V>
+    where
+        V: PartialEq,
+    {
+        let Some(at) = self.held.iter().position(|held| held.button == button) else {
+            return over;
+        };
+        let held = self.held.remove(at);
+        if held.told {
+            over.retain(|view| !held.views.contains(view));
+            return over;
+        }
+        let mut views = held.views;
+        views.retain(|view| !over.contains(view));
+        views.append(&mut over);
+        views
+    }
+
+    /// The release of `button` (of every button without one) may never come,
+    /// for something else took the mouse: the views to tell now. They do not
+    /// hear it again if it comes after all.
+    pub fn lost(&mut self, button: Option<MouseButton>) -> Vec<(MouseButton, Vec<V>)>
+    where
+        V: Clone,
+    {
+        let mut lost = Vec::new();
+        for held in &mut self.held {
+            if !held.told && button.is_none_or(|button| held.button == button) {
+                held.told = true;
+                lost.push((held.button, held.views.clone()));
+            }
+        }
+        lost
+    }
+
+    /// Views were removed: they hear nothing more.
+    pub fn cancel_removed(&mut self, mut is_removed: impl FnMut(&V) -> bool) {
+        for held in &mut self.held {
+            held.views.retain(|view| !is_removed(view));
+        }
+        self.held.retain(|held| !held.views.is_empty());
+    }
 }
 
 /// Tracks active non-primary mouse button presses for [`EventKind::AuxClick`]
@@ -993,20 +1117,147 @@ pub fn hover_changes<'a, V: PartialEq>(
     impl Iterator<Item = &'a V> + 'a,
     impl Iterator<Item = &'a V> + 'a,
 ) {
-    (
-        old.iter().filter(move |v| !new.contains(v)),
-        new.iter().rev().filter(move |v| !old.contains(v)),
-    )
+    changes(changed(old, new))
+}
+
+/// `old` and `new` without the views both end with, which are around those
+/// that changed, and whether what is left shares any: mostly not, as a view
+/// has the same views around it in both.
+#[inline]
+fn changed<'a, V: PartialEq>(mut old: &'a [V], mut new: &'a [V]) -> (&'a [V], &'a [V], bool) {
+    while let ([inside_old @ .., a], [inside_new @ .., b]) = (old, new)
+        && a == b
+    {
+        (old, new) = (inside_old, inside_new);
+    }
+    // One view in each: they differ, or the loop had gone on.
+    let few = new.is_empty() || old.len() + new.len() <= 2;
+    let shared = !few && old.iter().any(|v| new.contains(v));
+    (old, new, shared)
+}
+
+/// [`hover_changes`] of two lists that were [`changed`].
+#[inline]
+fn changes<'a, V: PartialEq>(
+    (old, new, shared): (&'a [V], &'a [V], bool),
+) -> (
+    impl Iterator<Item = &'a V> + 'a,
+    impl Iterator<Item = &'a V> + 'a,
+) {
+    let left = old.iter().filter(move |v| !shared || !new.contains(v));
+    let entered = new.iter().rev();
+    let entered = entered.filter(move |v| !shared || !old.contains(v));
+    (left, entered)
+}
+
+/// Whether the mouse has moved since the content under it did
+/// ([`MouseEvent::at_rest`](crate::MouseEvent::at_rest)), and which views the
+/// content brought under it. Such a view with a tooltip hears the mouse's
+/// first move on it whether or not it listens to moves
+/// ([`EventMask::first_move`]): asking for it only then would mount events for
+/// every trigger a scroll takes through under the mouse. For the backends; it
+/// keeps no list of views, so neither a move nor a pick of the hovered views
+/// costs more with more of them.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct MouseRest {
+    last: Cell<LastMoved>,
+    /// The content brought views under it among so many of them, counted
+    /// from the innermost: what is around a view stays or came with it. None
+    /// after [`LastMoved::Mouse`].
+    brought: Cell<usize>,
+    /// So many, counted from the outermost, the mouse did not come to by its
+    /// own move.
+    kept: Cell<usize>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum LastMoved {
+    #[default]
+    Mouse,
+    Content,
+    /// The mouse, for the first time since the content brought views under it.
+    MouseFirst,
+}
+
+impl MouseRest {
+    /// The content moved, or an event tells of the mouse where it is already.
+    pub fn rest(&self) {
+        self.last.set(LastMoved::Content);
+    }
+
+    /// The mouse moved.
+    #[inline]
+    pub fn moved(&self) {
+        if self.is_at_rest() {
+            self.last.set(match self.brought.get() {
+                0 => LastMoved::Mouse,
+                _ => LastMoved::MouseFirst,
+            });
+        }
+    }
+
+    /// Whether the content moved last.
+    #[inline]
+    pub fn is_at_rest(&self) -> bool {
+        self.last.get() == LastMoved::Content
+    }
+
+    /// Whether the mouse's move is its first since the content brought views
+    /// under it ([`first_move`](Self::first_move)). Not while the mouse rests:
+    /// a modifier key is told as a move.
+    #[inline]
+    pub fn is_first_move(&self) -> bool {
+        self.last.get() == LastMoved::MouseFirst
+    }
+
+    /// The views under the mouse went from `old` to `new`: [`hover_changes`],
+    /// keeping which of them the content brought.
+    #[inline]
+    pub fn hover_changes<'a, V: PartialEq>(
+        &self,
+        old: &'a [V],
+        new: &'a [V],
+    ) -> (
+        impl Iterator<Item = &'a V> + use<'a, V>,
+        impl Iterator<Item = &'a V> + use<'a, V>,
+    ) {
+        let changed = changed(old, new);
+        if self.last.get() != LastMoved::Mouse {
+            let around = new.len() - changed.1.len();
+            // Views that are removed left `old` without a word: it may have
+            // fewer than were brought.
+            let stayed = old.len().saturating_sub(self.brought.get());
+            self.brought.set(new.len() - around.min(stayed));
+            let own = !self.is_at_rest() && !changed.2;
+            self.kept.set(match own {
+                true => around.min(self.kept.get()),
+                false => new.len(),
+            });
+        }
+        changes(changed)
+    }
+
+    /// Those of the views under the mouse (`hovered`) whose tooltip waits for
+    /// its first move ([`is_first_move`](Self::is_first_move)) and that do not
+    /// listen to moves; `events` gives what a view listens to.
+    pub fn first_move<V: Clone>(&self, hovered: &[V], events: impl Fn(&V) -> EventMask) -> Vec<V> {
+        self.last.set(LastMoved::Mouse);
+        let own = hovered.len().saturating_sub(self.kept.get());
+        let brought = hovered.iter().take(self.brought.take()).skip(own);
+        let hears = |view: &&V| {
+            let events = events(view);
+            events.first_move() && !events.contains(EventKind::MouseMove)
+        };
+        brought.filter(hears).cloned().collect()
+    }
 }
 
 /// Whether a file drag at `now` says anything after `last`, where its
 /// destination last heard it is, and keeps it as the last: systems repeat a
 /// drag's updates while it rests, and `onFileDragOver` tells moves and
 /// modifier key changes only. The button let go is the drop's to tell.
-pub fn file_drag_moved(
-    last: &std::cell::Cell<Option<crate::MouseEvent>>,
-    now: crate::MouseEvent,
-) -> bool {
+pub fn file_drag_moved(last: &Cell<Option<crate::MouseEvent>>, now: crate::MouseEvent) -> bool {
     last.replace(Some(now)).is_none_or(|last| {
         (last.position, last.page_position, last.modifiers)
             != (now.position, now.page_position, now.modifiers)
@@ -1758,9 +2009,10 @@ pub enum FocusDirection {
 /// The views under `root` (itself first) in Tab order: depth first, each
 /// before its children in the order `children` gives them, except that a
 /// shown overlay's view (`tab_after`: its [`crate::ViewProps::tab_after`])
-/// goes right after the view it names and before that view's children,
-/// not among the children of the root view it is in. So a popover's
-/// content follows its trigger, as WAI-ARIA's non-modal popups have it.
+/// goes right after the view it names and before that view's children, or
+/// after all in the list it names, not among the children of the root view
+/// it is in. So a popover's content follows its trigger, as WAI-ARIA's
+/// non-modal popups have it, and what comes after a list its last row.
 /// An overlay whose view is not met stays where it is.
 ///
 /// For the backends that order Tab themselves: they filter the views it
@@ -1770,7 +2022,7 @@ pub fn tab_order<V>(
     root: V,
     children: impl FnMut(&V) -> Vec<V>,
     id: impl FnMut(&V) -> NodeId,
-    tab_after: impl FnMut(&V) -> Option<NodeId>,
+    tab_after: impl FnMut(&V) -> Option<TabAfter>,
 ) -> Vec<V> {
     let mut walk = TabWalk {
         children,
@@ -1789,7 +2041,7 @@ struct TabWalk<V, C, I, A> {
     id: I,
     tab_after: A,
     /// The overlays met, by the view they go after, until it is.
-    waiting: rustc_hash::FxHashMap<NodeId, Vec<V>>,
+    waiting: rustc_hash::FxHashMap<TabAfter, Vec<V>>,
     out: Vec<V>,
 }
 
@@ -1797,7 +2049,7 @@ impl<V, C, I, A> TabWalk<V, C, I, A>
 where
     C: FnMut(&V) -> Vec<V>,
     I: FnMut(&V) -> NodeId,
-    A: FnMut(&V) -> Option<NodeId>,
+    A: FnMut(&V) -> Option<TabAfter>,
 {
     fn visit(&mut self, view: V) {
         let own = (self.id)(&view);
@@ -1814,12 +2066,11 @@ where
                 None => rest.push(child),
             }
         }
-        for overlay in self.waiting.remove(&own).unwrap_or_default() {
-            self.visit(overlay);
-        }
+        self.visit_waiting(TabAfter::View(own));
         for child in rest {
             self.visit(child);
         }
+        self.visit_waiting(TabAfter::List(own));
         // Not met under this view: where they are.
         for (after, placed) in placed {
             let Some(waiting) = self.waiting.get_mut(&after) else {
@@ -1832,6 +2083,13 @@ where
             if waiting.is_empty() {
                 self.waiting.remove(&after);
             }
+            self.visit(overlay);
+        }
+    }
+
+    /// The overlays met that go at `place`, in the order they were met.
+    fn visit_waiting(&mut self, place: TabAfter) {
+        for overlay in self.waiting.remove(&place).unwrap_or_default() {
             self.visit(overlay);
         }
     }
@@ -1903,7 +2161,8 @@ pub fn presses_focused_control(
 pub struct ContextMenuHop {
     /// It listens to `onContextMenu`.
     pub listens: bool,
-    /// A text field, which has its own edit menu.
+    /// A text field, which has its own edit menu, or a web page, which has
+    /// its own menu too, where NSH sees the click before the page (Linux).
     pub field: bool,
     /// Selectable text (`userSelect: "text"`).
     pub selectable_text: bool,
@@ -1921,7 +2180,7 @@ pub struct ContextMenuHop {
 pub enum ContextMenuTarget {
     /// The view hears `onContextMenu`.
     Listener(usize),
-    /// A text field shows its own menu.
+    /// A text field or a web page shows its own menu.
     Field(usize),
     /// Selectable text or a selectable view shows the platform's edit menu.
     EditMenu(usize),
@@ -2528,6 +2787,78 @@ mod tests {
     }
 
     #[test]
+    fn a_view_the_content_brings_hears_the_mouses_first_move() {
+        // View 8 listens to moves as well, and 9 has no tooltip.
+        let events = |&id: &NodeId| {
+            let mut events = EventMask::default();
+            events.set(EventKind::MouseEnter, true);
+            events.set(EventKind::MouseMove, id == 8);
+            events.set_first_move(id != 9);
+            events
+        };
+        let rest = MouseRest::default();
+        let hover = |old: &[NodeId], new: &[NodeId]| {
+            let (left, entered) = rest.hover_changes(old, new);
+            let ids = (left.copied().collect(), entered.copied().collect());
+            let (left, entered) = hover_changes(old, new);
+            let plain: (Vec<_>, Vec<_>) = (left.copied().collect(), entered.copied().collect());
+            assert_eq!(ids, plain);
+        };
+        // The mouse came itself: only what the view listens to.
+        hover(&[], &[2]);
+        assert!(!rest.is_first_move());
+        // The content moved, and nothing changed under the mouse.
+        rest.rest();
+        hover(&[2], &[2]);
+        rest.moved();
+        assert!(!rest.is_first_move());
+        rest.rest();
+        hover(&[2], &[4, 3, 8, 9, 2]);
+        // A modifier key is told as a move where the mouse rests.
+        assert!(!rest.is_first_move());
+        // The content moved again before the mouse's move was told: 4 went.
+        rest.moved();
+        assert!(rest.is_first_move());
+        rest.rest();
+        hover(&[4, 3, 8, 9, 2], &[3, 8, 9, 2]);
+        rest.moved();
+        // The mouse's own move may take it to 4.
+        hover(&[3, 8, 9, 2], &[4, 3, 8, 9, 2]);
+        assert!(rest.is_first_move());
+        assert_eq!(rest.first_move(&[4, 3, 8, 9, 2], events), [3]);
+        assert!(!rest.is_first_move());
+        // The content moved, and brought no view that waits for it.
+        rest.rest();
+        hover(&[4, 3, 8, 9, 2], &[8, 9, 2]);
+        hover(&[8, 9, 2], &[9, 8, 9, 2]);
+        rest.moved();
+        assert!(rest.first_move(&[9, 8, 9, 2], events).is_empty());
+        // 5 is removed without a word, and 4 comes around the one that came:
+        // rather one too many than none.
+        rest.rest();
+        hover(&[2], &[5, 3, 2]);
+        hover(&[3, 2], &[3, 4, 2]);
+        rest.moved();
+        assert_eq!(rest.first_move(&[3, 4, 2], events), [3, 4, 2]);
+    }
+
+    #[test]
+    fn hover_changes_between_views_that_stay() {
+        // A view around the one under the mouse starts or stops to matter.
+        for (old, new, left, entered) in [
+            (&[1, 2, 3][..], &[1, 3][..], &[2][..], &[][..]),
+            (&[1, 3], &[1, 2, 3], &[], &[2]),
+            (&[1, 2], &[1, 2, 3], &[], &[3]),
+            (&[4, 1, 2], &[5, 1, 3], &[4, 2], &[3, 5]),
+            (&[3, 2, 1], &[3, 4, 5, 1], &[2], &[5, 4]),
+        ] {
+            let changes = hover_changes::<NodeId>(old, new);
+            assert_eq!(changes.0.copied().collect::<Vec<_>>(), left);
+            assert_eq!(changes.1.copied().collect::<Vec<_>>(), entered);
+        }
+    }
+
+    #[test]
     fn hit_areas() {
         let s = size(Points(10.0), Points(10.0));
         let slop = EdgeInsets::all(Points(5.0));
@@ -2839,23 +3170,32 @@ mod tests {
         // (id, tab_after, children): the root view holds a trigger with a
         // label, a button after it, then its overlays: one after the
         // label, one inside that one's content, one after a view that is
-        // not there, one after the root view itself.
-        let tree: &[(NodeId, Option<NodeId>, &[NodeId])] = &[
-            (1, None, &[2, 4, 5, 10, 7, 9]),
+        // not there, one after the root view itself, one after a list
+        // (the button, with two rows) and one after its first row.
+        use TabAfter::{List, View};
+        let tree: &[(NodeId, Option<TabAfter>, &[NodeId])] = &[
+            (1, None, &[2, 4, 14, 5, 10, 7, 9, 15]),
             (2, None, &[3]),
             (3, None, &[]),
-            (4, None, &[]),
-            (5, Some(3), &[6]),
+            (4, None, &[12, 13]),
+            (12, None, &[]),
+            (13, None, &[]),
+            (14, Some(List(4)), &[]),
+            (15, Some(View(12)), &[]),
+            (5, Some(View(3)), &[6]),
             (6, None, &[]),
-            (10, Some(6), &[11]),
+            (10, Some(View(6)), &[11]),
             (11, None, &[]),
-            (7, Some(99), &[8]),
+            (7, Some(View(99)), &[8]),
             (8, None, &[]),
-            (9, Some(1), &[]),
+            (9, Some(View(1)), &[]),
         ];
         let node = |id: NodeId| tree.iter().find(|n| n.0 == id).unwrap();
         let order = tab_order(1, |&id| node(id).2.to_vec(), |&id| id, |&id| node(id).1);
-        assert_eq!(order, vec![1, 9, 2, 3, 5, 6, 10, 11, 4, 7, 8]);
+        assert_eq!(
+            order,
+            vec![1, 9, 2, 3, 5, 6, 10, 11, 4, 12, 15, 13, 14, 7, 8]
+        );
     }
 
     #[test]
@@ -3108,7 +3448,7 @@ mod tests {
             crate::MouseEvent::new(position, position, modifiers, button)
         };
         let left = Some(crate::MouseButton::Left);
-        let last = std::cell::Cell::new(None);
+        let last = Cell::new(None);
         assert!(file_drag_moved(&last, at(1.0, false, left)));
         assert!(!file_drag_moved(&last, at(1.0, false, left)));
         assert!(file_drag_moved(&last, at(1.0, true, left)));
@@ -3117,6 +3457,51 @@ mod tests {
         assert!(file_drag_moved(&last, at(3.0, true, left)));
         last.set(None);
         assert!(file_drag_moved(&last, at(3.0, true, left)));
+    }
+
+    #[test]
+    fn a_view_hears_the_release_of_the_button_it_heard_go_down_once() {
+        use MouseButton::{Left, Middle, Right};
+        let mut tracker: MouseDownTracker<u32> = MouseDownTracker::new();
+        let listening = |kind| {
+            let mut events = EventMask::default();
+            events.set(kind, true);
+            events
+        };
+        tracker.events_changed(listening(EventKind::MouseUp));
+        assert!(!tracker.listens());
+        tracker.events_changed(listening(EventKind::MouseDown));
+        tracker.events_changed(EventMask::default());
+        assert!(tracker.listens());
+
+        // Nothing held: those under the mouse.
+        assert_eq!(tracker.release(Left, vec![1, 2]), [1, 2]);
+        // Over it, over another, over nothing; each button on its own.
+        tracker.press(Left, p(1.0, 1.0), vec![1, 2]);
+        tracker.press(Middle, p(3.0, 4.0), vec![1]);
+        assert_eq!(tracker.pressed_at(), p(3.0, 4.0));
+        assert_eq!(tracker.release(Middle, vec![3, 2]), [1, 3, 2]);
+        assert_eq!(tracker.release(Left, vec![2, 9]), [1, 2, 9]);
+        tracker.press(Right, p(1.0, 1.0), vec![1]);
+        assert_eq!(tracker.release(Right, vec![]), [1]);
+
+        // Told early, not again when the release comes; the next is new.
+        tracker.press(Left, p(1.0, 1.0), vec![1]);
+        tracker.press(Right, p(1.0, 1.0), vec![1]);
+        assert!(tracker.holds(Right) && !tracker.holds(Middle));
+        assert_eq!(tracker.lost(Some(Right)), [(Right, vec![1])]);
+        assert!(!tracker.holds(Right) && tracker.holds(Left));
+        assert_eq!(tracker.lost(None), [(Left, vec![1])]);
+        assert!(tracker.lost(None).is_empty());
+        assert_eq!(tracker.release(Right, vec![1, 2]), [2]);
+        assert_eq!(tracker.release(Right, vec![1, 2]), [1, 2]);
+        tracker.press(Left, p(1.0, 1.0), vec![]);
+        assert_eq!(tracker.release(Left, vec![1]), [1]);
+
+        // A removed view hears nothing.
+        tracker.press(Left, p(1.0, 1.0), vec![1, 2]);
+        tracker.cancel_removed(|&view| view == 1);
+        assert_eq!(tracker.release(Left, vec![]), [2]);
     }
 
     #[test]

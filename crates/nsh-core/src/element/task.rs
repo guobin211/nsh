@@ -26,6 +26,7 @@ use tokio::runtime::Handle;
 use crate::{
     AlertDialogRequest, Command, NodeId, ROOT_ID, StatusBarSetting,
     geometry::{DevicePixels, Size},
+    ops::Prop,
     time::Instant,
 };
 
@@ -77,6 +78,21 @@ pub(crate) enum Action {
     /// resize drags (panels, dock edges) so offscreen wrapping text defers
     /// re-measurement until the drag ends.
     LiveResize(bool),
+    /// A prop a ref sets on its element's node
+    /// ([`super::ElementRef::__correct_on_press`]).
+    SetProp(NodeId, Prop),
+    /// The updater restarts the app into what it installed or downloaded:
+    /// `Application.restart()`'s command, but NSH's own, so it needs no
+    /// `application` capability (`Core::updater_restart`).
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    UpdaterRestart,
     /// A listener a ref adds to its element's node, or takes off it
     /// ([`super::ElementRef::listen_mouse_move`]).
     Listen {
@@ -205,6 +221,9 @@ pub(crate) enum Action {
     /// The distance overlays without a `margin` keep from the window's
     /// edges ([`crate::element::set_snap_to_window_margin`]).
     SnapToWindowMargin(crate::geometry::Points),
+    /// The orientations the screen may take while no page sets its own
+    /// ([`crate::mobile::set_supported_orientations`]).
+    Orientations(u8),
     /// Chooses the application menu's item `id`, as the platform reports
     /// a choice of its menu bar ([`super::desktop::choose_application_menu_item`]).
     ChooseMenuItem(u32),
@@ -339,6 +358,9 @@ pub(crate) enum Action {
     /// the node, with the layout of the last commit; `None`: the pointer
     /// left.
     HoverAt(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>),
+    /// Holds what a pointer down at the page position would press inside
+    /// the node, with the layout of the last commit; `None`: it is up.
+    PressDownAt(NodeId, Option<crate::Point<crate::Points>>),
 }
 
 /// What a sound or a player asks of the core ([`Action::Audio`]).
@@ -642,6 +664,8 @@ pub(crate) struct Executor {
     /// What waits for the views of the commit being made
     /// ([`super::after_render`]).
     rendered: RefCell<Vec<AfterAnswer>>,
+    /// How many rounds rendered ([`super::render_round`]).
+    pub(crate) rounds: std::cell::Cell<u64>,
     /// The engine's sounds ([`super::audio`]).
     pub(crate) sounds: RefCell<super::audio::Sounds>,
 }

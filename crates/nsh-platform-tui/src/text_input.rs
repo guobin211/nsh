@@ -1,5 +1,7 @@
 //! Terminal presentation and event protocol around the core's text editor.
 
+use std::borrow::Cow;
+
 use nsh_core::{
     Bounds, EventKind, EventPayload, InputConfig, NodeId, PayloadValue, Points, SubmitBehavior,
     TextAlign,
@@ -17,6 +19,10 @@ use ratatui_widgets::paragraph::Paragraph;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{geometry::CellBounds, key_scheme::EditAction};
+
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
 
 pub(crate) struct EditContext<'a> {
     pub(crate) config: &'a InputConfig,
@@ -80,9 +86,10 @@ impl Field {
     /// JS's text, unless the user typed since JS saw `count`. True when it
     /// is dropped as stale: a selection JS set with it is stale too.
     pub(crate) fn set_value(&mut self, text: &str, count: u32) -> bool {
-        if count < self.count {
+        if count & EDITS < self.count & EDITS {
             return true;
         }
+        self.count = count;
         if text != self.model.text() {
             self.model.set_text(text);
             self.layout_key = None;
@@ -156,6 +163,16 @@ impl Field {
         }
         self.goal_column = None;
         self.report(id, control, inserted.is_some());
+    }
+
+    /// `insertText`: `text` in place of the selection, as the user's edit.
+    /// Whether anything changed, for the app to be told.
+    pub(crate) fn replace(&mut self, config: &InputConfig, text: &str) -> bool {
+        if !config.editable {
+            return false;
+        }
+        self.goal_column = None;
+        self.model.insert(text, config.max_length).is_some()
     }
 
     pub(crate) fn paste(
@@ -244,7 +261,9 @@ impl Field {
                     self.model.select(caret, to);
                 }
                 if self.model.has_selection() {
-                    *kill = self.model.selected().to_owned();
+                    if !config.secure {
+                        *kill = self.model.selected().to_owned();
+                    }
                     changed = self.model.delete(Unit::Char, false);
                 }
             }
@@ -259,13 +278,22 @@ impl Field {
                     self.model.select(caret, to);
                 }
                 if self.model.has_selection() {
-                    *kill = self.model.selected().to_owned();
+                    if !config.secure {
+                        *kill = self.model.selected().to_owned();
+                    }
                     changed = self.model.delete(Unit::Char, false);
                 }
             }
             Yank => {
-                if !kill.is_empty() {
-                    changed = self.model.insert(kill, config.max_length).is_some();
+                // Every field yanks the same text: a single-line one takes
+                // what a multi-line one killed as it takes a paste.
+                let text = if config.multiline {
+                    Cow::Borrowed(kill.as_str())
+                } else {
+                    Cow::Owned(text_edit::pasted(kill, false))
+                };
+                if !text.is_empty() {
+                    changed = self.model.insert(&text, config.max_length).is_some();
                 }
             }
             Transpose => {
@@ -404,13 +432,7 @@ impl Field {
             });
         }
         for row in &mut self.rows {
-            let spare = self.columns.saturating_sub(row.width);
-            row.indent = match config.align {
-                TextAlign::Center => spare / 2,
-                TextAlign::Right => spare,
-                TextAlign::Auto if config.rtl => spare,
-                _ => 0,
-            };
+            row.indent = indent(config, self.columns, || row.width);
         }
     }
 
@@ -608,7 +630,14 @@ impl Field {
             config
                 .placeholder
                 .lines()
-                .map(|line| Line::styled(crate::control::cell_string(line), style))
+                .map(|line| {
+                    let mut line = crate::control::cell_string(line);
+                    let indent = indent(config, self.columns, || crate::text_width(&line));
+                    if indent > 0 {
+                        line.to_mut().insert_str(0, &" ".repeat(indent));
+                    }
+                    Line::styled(line, style)
+                })
                 .collect()
         } else {
             self.rows
@@ -649,6 +678,42 @@ impl Field {
         Paragraph::new(lines)
             .scroll(scroll)
             .render(self.visible, buffer);
+    }
+}
+
+/// The blank columns that align a line `width` wide in a field `columns`
+/// wide, measured only where the alignment takes them.
+fn indent(config: &InputConfig, columns: usize, width: impl FnOnce() -> usize) -> usize {
+    let spare = || columns.saturating_sub(width());
+    match config.align {
+        TextAlign::Center => spare() / 2,
+        TextAlign::Right => spare(),
+        TextAlign::Auto if config.rtl => spare(),
+        _ => 0,
+    }
+}
+
+pub(crate) fn mutates_field(action: EditAction) -> bool {
+    match action {
+        EditAction::Move(_, _)
+        | EditAction::ReadlineWord(_)
+        | EditAction::Boundary(_)
+        | EditAction::Document(_)
+        | EditAction::Vertical(_)
+        | EditAction::SelectAll
+        | EditAction::Copy
+        | EditAction::Leave => false,
+        EditAction::Delete(_, _)
+        | EditAction::KillLine(_)
+        | EditAction::KillWord(_)
+        | EditAction::KillWhitespaceWord
+        | EditAction::Yank
+        | EditAction::Transpose
+        | EditAction::Cut
+        | EditAction::Paste
+        | EditAction::Undo
+        | EditAction::Redo
+        | EditAction::Enter(_) => true,
     }
 }
 

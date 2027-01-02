@@ -2186,10 +2186,7 @@ fn bytes_in_memory_decode_at_another_size_without_a_download_slot() {
     let (images, decodes) = images(&Budget::new(64 << 20), loader);
     let load = |side: f32| {
         let (tx, rx) = mpsc::channel();
-        let request = Request {
-            location: Location::File(path.clone()),
-            ..request(&Context::default(), "file:///unused.png", side)
-        };
+        let request = request(&Context::default(), path.to_str().unwrap(), side);
         images
             .load(request, Box::new(move |r| tx.send(r).unwrap()))
             .detach();
@@ -2206,4 +2203,305 @@ fn bytes_in_memory_decode_at_another_size_without_a_download_slot() {
     // The file went: the load still ends, with an error.
     std::fs::remove_file(&path).unwrap();
     assert!(next(&load(200.0)).is_err());
+}
+
+/// Images asked for ahead are decoded on the decode threads, one decode a
+/// key, and the wait for them has an end: a slow one goes on without it.
+#[test]
+fn prepared_images_are_in_memory_and_a_slow_one_holds_nobody_up() {
+    let loader = own_loader();
+    let budget = Budget::new(64 << 20);
+    let decodes = Arc::new(Mutex::new(Vec::new()));
+    let (go, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let log = decodes.clone();
+    let images = Images::new(&budget, move |bytes: &ImageData, target: &Target| {
+        let name = std::thread::current().name().map(str::to_owned);
+        log.lock().unwrap().push(name.unwrap_or_default());
+        if bytes.ends_with(b"slow") {
+            let _ = held.lock().unwrap().recv();
+        }
+        Ok((target.longest, target.natural.ok_or("no size")?, 4))
+    })
+    .on(loader);
+    let icon = |name: &str, tail: &[u8]| {
+        let mut bytes = png(24, 24);
+        bytes.extend(tail);
+        Request {
+            location: Location::Memory(name.into(), ImageData::new(bytes)),
+            context: Context::default(),
+            declared: None,
+            want: Want {
+                size: size(Points(12.0), Points(12.0)),
+                scale: 2.0,
+                mode: ResizeMode::Contain,
+            },
+            frames: Frames::All,
+            priority: Priority::Visible,
+            progress: None,
+        }
+    };
+    let (a, b, slow) = (icon("a", b""), icon("b", b""), icon("slow", b"slow"));
+    let long = Duration::from_secs(5);
+    images.prepare(vec![a.clone(), b.clone(), a.clone()], long);
+    assert_eq!(images.cached(&a).unwrap().0.value, 24);
+    assert!(images.cached(&b).is_some());
+    let threads = decodes.lock().unwrap().clone();
+    assert_eq!(threads.len(), 2, "one decode a key");
+    let decoding = |name: &String| name.starts_with("nsh-image-decode");
+    assert!(threads.iter().all(decoding), "{threads:?}");
+    // What is in memory is not waited for, nor asked for again.
+    images.prepare(vec![a.clone(), b], long);
+    assert_eq!(decodes.lock().unwrap().len(), 2);
+
+    let started = Instant::now();
+    images.prepare(vec![slow.clone()], Duration::from_millis(20));
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    assert!(images.cached(&slow).is_none());
+    // It goes on, and who asks meanwhile gets that decode.
+    let (tx, rx) = mpsc::channel();
+    let _ticket = images.load(slow, Box::new(move |r| tx.send(r.is_ok()).unwrap()));
+    go.send(()).unwrap();
+    assert!(rx.recv_timeout(long).unwrap());
+    assert_eq!(decodes.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn reloading_a_running_decode_after_its_waiter_gives_up_shares_it_and_keeps_its_picture() {
+    let loader = own_loader();
+    let budget = Budget::new(64 << 20);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let (evicted_tx, evicted_rx) = mpsc::channel();
+    let gate = Mutex::new(gate_rx);
+    let decodes = Arc::new(AtomicUsize::new(0));
+    let count = decodes.clone();
+    let images = Images::with_on_evict(
+        &budget,
+        move |_: &ImageData, target: &Target| {
+            let id = count.fetch_add(1, Ordering::SeqCst);
+            started_tx.send(id).unwrap();
+            if id == 0 {
+                gate.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            Ok((id, target.natural.ok_or("no size")?, 64))
+        },
+        move |id: &usize| {
+            let _ = evicted_tx.send(*id);
+        },
+    )
+    .on(loader);
+
+    let req = Request {
+        location: Location::Memory("inline:photo".into(), ImageData::new(png(128, 128))),
+        context: Context::default(),
+        declared: None,
+        want: Want::natural(1.0),
+        frames: Frames::All,
+        priority: Priority::Visible,
+        progress: None,
+    };
+
+    // Start a decode on a worker, then drop the sole waiter while it is still
+    // running (for example, a view unmounting mid-decode).
+    let first = images.load(req.clone(), Box::new(|_| panic!("cancelled waiter ran")));
+    assert_eq!(next(&started_rx), 0);
+    drop(first);
+
+    // Remounting the same key before the running decode finishes must attach
+    // to that decode rather than spawning a second one that overwrites and
+    // evicts the picture handed to the remounted view.
+    let (tx2, rx2) = mpsc::channel();
+    let second = images.load_keyed(req.clone(), Box::new(move |r| tx2.send(r).unwrap()));
+    let (queued, running) = {
+        let d = lock(&loader.decodes);
+        (d.queue.len(), d.threads - d.idle)
+    };
+    assert_eq!(
+        (queued, running, decodes.load(Ordering::SeqCst)),
+        (0, 1, 1),
+        "reloading an in-flight decode must not queue or run a second decode"
+    );
+    // Even a second unmount/remount cycle while the worker is still decoding
+    // keeps sharing that one running decode.
+    drop(second);
+    assert!(rx2.try_recv().is_err());
+    let (tx3, rx3) = mpsc::channel();
+    let _third = images.load_keyed(req, Box::new(move |r| tx3.send(r).unwrap()));
+    assert_eq!(lock(&loader.decodes).queue.len(), 0);
+    gate_tx.send(()).unwrap();
+    let (decoded, key, lease) = next(&rx3).unwrap();
+    assert_eq!(decoded.value, 0);
+    assert_eq!(decodes.load(Ordering::SeqCst), 1);
+    assert!(evicted_rx.try_recv().is_err());
+    assert_eq!(images.memory().get(&key).unwrap().0.value, 0);
+    drop(lease);
+    budget.clear();
+    assert_eq!(next(&evicted_rx), 0);
+
+    // A running decode whose last waiter gives up and is never rejoined still
+    // finishes and releases its pending slot cleanly.
+    let zero_budget = Budget::new(0);
+    let (orphan_started_tx, orphan_started_rx) = mpsc::channel();
+    let (orphan_gate_tx, orphan_gate_rx) = mpsc::channel();
+    let orphan_gate = Mutex::new(orphan_gate_rx);
+    let (orphan_evicted_tx, orphan_evicted_rx) = mpsc::channel();
+    let orphan_images = Images::with_on_evict(
+        &zero_budget,
+        move |_: &ImageData, target: &Target| {
+            orphan_started_tx.send(()).unwrap();
+            orphan_gate
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok((7_usize, target.natural.ok_or("no size")?, 64))
+        },
+        move |id: &usize| {
+            let _ = orphan_evicted_tx.send(*id);
+        },
+    )
+    .on(loader);
+    let orphan_req = Request {
+        location: Location::Memory("inline:orphan".into(), ImageData::new(png(32, 32))),
+        context: Context::default(),
+        declared: None,
+        want: Want::natural(1.0),
+        frames: Frames::All,
+        priority: Priority::Visible,
+        progress: None,
+    };
+    let orphan = orphan_images.load(
+        orphan_req.clone(),
+        Box::new(|_| panic!("cancelled orphan waiter ran")),
+    );
+    next(&orphan_started_rx);
+    drop(orphan);
+    assert_eq!(orphan_images.pending_len(), 1);
+    orphan_gate_tx.send(()).unwrap();
+    assert_eq!(next(&orphan_evicted_rx), 7);
+    assert_eq!(orphan_images.pending_len(), 0);
+    assert_eq!(zero_budget.used(), 0);
+}
+
+#[test]
+fn cancelling_an_image_decode_whose_callback_drops_another_does_not_deadlock() {
+    let loader = own_loader();
+    let releases = occupy_decoders(loader);
+    let budget = Budget::new(64 << 20);
+    let (images, decodes) = images(&budget, loader);
+    let req = |name: &str| Request {
+        location: Location::Memory(name.into(), ImageData::new(png(16, 16))),
+        context: Context::default(),
+        declared: None,
+        want: Want::natural(1.0),
+        frames: Frames::All,
+        priority: Priority::Normal,
+        progress: None,
+    };
+    let inner = images.load(
+        req("inline:inner"),
+        Box::new(|_| panic!("nested cancelled image decode ran")),
+    );
+    let outer = images.load(req("inline:outer"), Box::new(move |_| drop(inner)));
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(outer);
+        let _ = dropped_tx.send(());
+    });
+    dropped_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("re-entrant image decode cancellation must not deadlock");
+    assert_eq!(images.pending_len(), 0);
+    assert!(lock(&loader.decodes).queue.is_empty());
+    for release in releases {
+        release.send(()).unwrap();
+    }
+    assert!(decodes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn panicking_image_decode_answers_waiters_and_clears_pending() {
+    let loader = own_loader();
+    let mut releases = occupy_decoders(loader);
+    // Leave exactly one worker free so the barrier decode below proves that
+    // the worker running the panicking decode survived and cleared `pending`.
+    releases.pop().unwrap().send(()).unwrap();
+
+    let budget = Budget::new(64 << 20);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let gate = Mutex::new(gate_rx);
+    let fail = Arc::new(AtomicBool::new(true));
+    let should_fail = fail.clone();
+    let images = Images::new(&budget, move |_: &ImageData, target: &Target| {
+        if should_fail.load(Ordering::SeqCst) {
+            started_tx.send(()).unwrap();
+            gate.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            panic!("corrupt frame");
+        }
+        Ok((42_usize, target.natural.ok_or("no size")?, 64))
+    })
+    .on(loader);
+    let req = |name: &str| Request {
+        location: Location::Memory(name.into(), ImageData::new(png(16, 16))),
+        context: Context::default(),
+        declared: None,
+        want: Want::natural(1.0),
+        frames: Frames::All,
+        priority: Priority::Visible,
+        progress: None,
+    };
+
+    // Active waiters get an error instead of hanging when the decoder unwinds.
+    let (tx, rx) = mpsc::channel();
+    let _live = images.load(
+        req("inline:bad-live"),
+        Box::new(move |r| tx.send(r).unwrap()),
+    );
+    next(&started_rx);
+    gate_tx.send(()).unwrap();
+    let Err(err) = next(&rx) else {
+        panic!("panicking decode should report an error");
+    };
+    assert!(err.contains("corrupt frame"), "unexpected error: {err}");
+    assert_eq!(images.pending_len(), 0);
+
+    // An orphan running decode whose last waiter already gave up also clears
+    // its pending entry on unwind, so a later load of that key is answered.
+    let orphan = images.load(
+        req("inline:bad-orphan"),
+        Box::new(|_| panic!("cancelled waiter ran")),
+    );
+    next(&started_rx);
+    drop(orphan);
+    assert_eq!(images.pending_len(), 1);
+
+    let (barrier_tx, barrier_rx) = mpsc::channel();
+    loader
+        .decode(Priority::Normal, move || barrier_tx.send(()).unwrap())
+        .detach();
+    fail.store(false, Ordering::SeqCst);
+    gate_tx.send(()).unwrap();
+    next(&barrier_rx);
+    assert_eq!(images.pending_len(), 0);
+
+    let (tx2, rx2) = mpsc::channel();
+    let _retry = images.load(
+        req("inline:bad-orphan"),
+        Box::new(move |r| tx2.send(r).unwrap()),
+    );
+    let (decoded, _lease) = next(&rx2).expect("later load of unwound key should succeed");
+    assert_eq!(decoded.value, 42);
+
+    for release in releases {
+        release.send(()).unwrap();
+    }
 }

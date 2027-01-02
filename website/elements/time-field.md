@@ -70,6 +70,11 @@ The value is a time of day on a 24-hour clock, as an HTML `<input type="time">`'
 reports each edit with `onChange({ value })`; the app sets `value` to follow it. Left out, the field keeps its own
 time, from `defaultValue` at first (default `00:00`).
 
+An app that refuses an edit (a slot taken, a time between the quarter hours) leaves `value` as it is, and the field goes
+back to it: at once after a step or a press on AM / PM (with what was typed before it), and when the field is left (or
+disabled) after typing, as a time is typed a segment at a time. An app that takes an edit later, after a request, sets `value` first and puts it back if
+the request fails.
+
 `precision` is the smallest unit the field edits, `"minute"` (the default) or `"second"`. `hourCycle` is how it counts
 the hours: `"h23"` (the default) from 00 to 23, `"h12"` from 12 to 11 with an AM/PM segment after the numbers. The
 user's is `"h12"` where `localeSettings().hourCycle` is `"h11"` or `"h12"`, else `"h23"`
@@ -78,15 +83,19 @@ user's is `"h12"` where `localeSettings().hourCycle` is `"h11"` or `"h12"`, else
 `min` and `max` bound the time, in the same `"HH:MM"` or `"HH:MM:SS"` form as `value`: business hours, an
 appointment window. A step that would go past a bound lands on it, and one at the bound that would leave the range
 does nothing (it does not wrap out of it). Typed digits that make a time outside the range are held to the nearest
-bound when the segment completes (a half-typed segment is held when the selection moves or the field is left). With
-`min` later than `max`, neither applies. Without them the field accepts any time, as before.
+bound when the segment completes (a half-typed segment is held when the selection moves or the field is left). On a
+12-hour clock, a typed hour outside the range first takes the half of the day that is in it, or nearer to it: from
+`09:00` to `17:00`, a `2` typed over 10 AM is 2 PM. `onChange` reports the time held to the range from the first digit,
+so the value is in range whenever the app reads it. With `min` later than `max`, neither applies. Without them the
+field accepts any time, as before.
 
 ## Editing
 
 One segment is selected; the keys edit it, as `gpui-base`'s time field:
 
-- Up and Down step the segment by one and wrap around (59 to 00) without carrying into the next segment. With
-  `min` / `max`, a step that would go past a bound lands on it instead, and one at the bound does nothing.
+- Up and Down step the segment by one and wrap around (59 to 00) without carrying into the next segment; on a
+  12-hour clock, stepping the hour across 12 crosses AM and PM (11 AM to 12 PM, 11 PM to 12 AM). With `min` / `max`,
+  a step that would go past a bound lands on it instead, and one at the bound does nothing.
 - Digits type into it, two at a time: a digit that cannot start a longer value (a `7` in the hour) completes the
   segment and moves to the next.
 - `a` and `p` set AM and PM.

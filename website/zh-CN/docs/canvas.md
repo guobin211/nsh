@@ -237,7 +237,7 @@ fn heart(size: f32, color: Rgba) -> impl IntoElement {
 }
 ```
 
-`Path2D` 拥有与上下文相同的路径方法（`moveTo`、`arc`、`roundRect` 等）以及 `addPath(other)`。`new Path2D(other)` 复制一条路径。
+`Path2D` 拥有与上下文相同的路径方法（`moveTo`、`arc`、`roundRect` 等）以及 `addPath(other)`。`new Path2D(other)` 复制一条路径。如果路径会超出应用的画布上限（未设置时约为 800 万个录制的数值），两者都会抛出 `RangeError`。
 
 ## 渐变
 
@@ -531,6 +531,7 @@ canvas(move || {
 - 每次绘制都重新录制全部内容。让工作量与显示的内容相称，把每帧都变化的数据放在动画值而不是 signal 中。
 - 如果一幅绘制既有静态部分又有频繁变化的部分，把它拆成上下叠放的两个画布，这样只有一个需要重绘。
 - 在可缩放的滚动视图中，缩放结束后画布会按缩放后的分辨率重新绘制。
+- 成千上万个元素需要平移和缩放时，使用 `gpuView`：[可平移缩放的大型场景](./coding-guides.md#可平移缩放的大型场景)。
 
 ## 相关内容
 

@@ -23,7 +23,14 @@ use nsh_core::{
     platform::Os,
 };
 
-use crate::selector::{Matcher, Selector, TextMatch};
+use crate::{
+    bound::Ends,
+    selector::{Matcher, Selector, TextMatch},
+};
+
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
 
 /// The surface's root view: every app view hangs below it.
 const ROOT: NodeId = 1;
@@ -192,6 +199,22 @@ pub(crate) enum RightClick {
     Dismiss(NodeId),
 }
 
+/// What has the keyboard focus in one window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WindowFocus {
+    /// The input that has it.
+    pub(crate) input: Option<NodeId>,
+    /// The view (not an input) that has it.
+    pub(crate) view: Option<NodeId>,
+}
+
+impl WindowFocus {
+    /// The input or the view that has it.
+    pub(crate) fn current(self) -> Option<NodeId> {
+        self.input.or(self.view)
+    }
+}
+
 /// The native views as the mount items built them: their tree, what they
 /// show (text, test id, accessibility label), the events they report,
 /// inputs' text, scroll views' offsets, the screens and modals a back
@@ -203,11 +226,11 @@ pub struct Screen {
     /// Children of each view, bottom to top.
     children: HashMap<NodeId, Vec<NodeId>>,
     commands: Vec<(NodeId, Command)>,
-    /// The input that has the focus.
-    focused: Option<NodeId>,
-    /// The view that takes presses Tab gave the keyboard focus to (macOS,
-    /// the web).
-    key_focus: Option<NodeId>,
+    /// What has the keyboard focus in each window, by the window's root.
+    focus: BTreeMap<NodeId, WindowFocus>,
+    /// The root of the window the keys go to, on a desktop; `None` where
+    /// the app has no windows of its own: it has one focus.
+    key_window: Option<NodeId>,
     /// Inputs configured to take the focus when they mount (`autoFocus`)
     /// that are not in a window yet, in the order they were configured.
     auto_focus: Vec<NodeId>,
@@ -215,6 +238,9 @@ pub struct Screen {
     /// content's new end), whose offset the engine is told
     /// ([`Screen::take_scrolled`]), as a platform reports it.
     scrolled: Vec<NodeId>,
+    /// Scroll views that came to rest where a `contentInset` put them
+    /// ([`Screen::take_rested`]), as Android tells of its own.
+    rested: Vec<NodeId>,
     /// Scroll views whose content, viewport or `contentInset` the batch
     /// being applied changed ([`Screen::pull_back`]).
     resized: Vec<NodeId>,
@@ -286,7 +312,26 @@ pub struct Screen {
     /// The views under the mouse that care (`input::hoverable`), innermost
     /// first.
     hovered: Vec<NodeId>,
-    /// Views a removal took out of the hover or the keyboard focus, with
+    /// The views pressed by an active headless finger (`Grab::pressed`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pressed: Vec<NodeId>,
+    /// The press view and target node of an active headless finger.
+    #[cfg(not(target_arch = "wasm32"))]
+    press_nodes: Vec<NodeId>,
+    /// Separate inner node owning only `LongPress`, when distinct from `press_nodes`.
+    #[cfg(not(target_arch = "wasm32"))]
+    long_press_node: Option<NodeId>,
+    /// Set when a tracked press node leaves the tree (`taken_out` or span replacement).
+    #[cfg(not(target_arch = "wasm32"))]
+    press_lost: bool,
+    /// Removed text span whose press ownership was lost, so headless can clear
+    /// its core `PRESSED` state even after `drop_spans` deletes its model entry.
+    #[cfg(not(target_arch = "wasm32"))]
+    lost_span: Option<NodeId>,
+    /// Set when a separate long-press-only owner leaves the tree (`taken_out`).
+    #[cfg(not(target_arch = "wasm32"))]
+    long_press_lost: bool,
+    /// Views a removal took out of the hover, press or keyboard focus, with
     /// their states since, for the engine ([`Screen::take_restated`]).
     restated: Vec<(NodeId, u16)>,
     /// The context menu the app showed (`Menu.popup`), until it is chosen
@@ -402,7 +447,7 @@ struct View {
     focusable: Option<bool>,
     /// A shown overlay's place in the Tab order
     /// ([`nsh_core::ViewProps::tab_after`]).
-    tab_after: Option<NodeId>,
+    tab_after: Option<nsh_core::TabAfter>,
     /// The keys it captures for itself and what it holds (`capture_keys`):
     /// a press one of them matches is the platform's, so it types nothing
     /// and runs no default.
@@ -476,6 +521,8 @@ struct View {
     animated_transform: [Option<f32>; nsh_core::MAX_TRANSFORMS],
     /// Its own `opacity`, `None` until its style arrives (fully opaque).
     opacity: Option<f32>,
+    /// Whether animated values are bound to it.
+    bound: bool,
     /// Its `backgroundColor`, `0xRRGGBBAA`; transparent is `0`.
     background: u32,
     /// Its border widths (top, right, bottom, left).
@@ -502,9 +549,13 @@ struct View {
     /// Its children are read in screen order along this axis (a list in
     /// its parent's viewport, `ViewProps::screen_order`).
     screen_order: Option<nsh_core::geometry::Axis>,
+    /// They are read from the right (`ViewProps::right_to_left`).
+    right_to_left: bool,
     /// An overlay the platform shows beyond its root view
     /// (`ViewProps::beyond_root`): its window's bounds do not hide it.
     beyond_root: bool,
+    /// An overlay placed beside an anchor (`ViewProps::overlay_anchor`).
+    anchored: bool,
     /// A node of a canvas's drawing, not a view of its own.
     canvas_node: bool,
     /// The registered native component the view hosts (`native()`).
@@ -593,6 +644,10 @@ pub struct AccessibilityNode {
     pub current: Option<nsh_core::AccessibilityCurrent>,
     /// Its `accessibilityState.busy`: it is loading.
     pub busy: bool,
+    /// The control requires input or a selection.
+    pub required: bool,
+    /// The control's value failed validation.
+    pub invalid: bool,
     /// Its `accessibilityValue.text`.
     pub value: Option<String>,
     /// It is a multi-line text field (an input's `multiline`); `false` for
@@ -871,7 +926,7 @@ impl Screen {
             // An input inside a disabled view takes no focus, as a
             // disabled fieldset's controls.
             if !self.in_disabled_view(id) {
-                self.focused = Some(id);
+                self.focus_input(id);
             }
             false
         });
@@ -995,6 +1050,9 @@ impl Screen {
                     self.resized.push(*id);
                 }
             }
+            MountItem::AnimationBindings { id, bindings } => {
+                self.nodes.entry(*id).or_default().bound = !bindings.is_empty();
+            }
             MountItem::ViewStyle { id, style } => {
                 let view = self.nodes.entry(*id).or_default();
                 view.hidden = style.hidden;
@@ -1012,12 +1070,12 @@ impl Screen {
                 view.effects = style.effects.clone();
             }
             MountItem::ScrollBehavior { id, behavior } => {
-                let (start, _) = self.scroll_range(*id);
+                let was = self.scroll_room(*id);
                 if let Some(scroll) = self.scroll_mut(*id) {
                     scroll.locked = !behavior.enabled;
                     scroll.behavior = (**behavior).clone();
                 }
-                self.start_moved(*id, start);
+                self.room_changed(*id, was);
                 self.resized.push(*id);
             }
             MountItem::Events { id, events } => self.nodes.entry(*id).or_default().events = *events,
@@ -1056,7 +1114,9 @@ impl Screen {
                 view.pointer_events = props.pointer_events;
                 view.hit_slop = props.hit_slop;
                 view.screen_order = props.screen_order;
+                view.right_to_left = props.right_to_left;
                 view.beyond_root = props.beyond_root;
+                view.anchored = props.overlay_anchor.is_some();
             }
             MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),
             MountItem::TrackStates { id, states } => {
@@ -1114,8 +1174,9 @@ impl Screen {
             MountItem::InputValue { id, text, count } => {
                 // A value based on fewer edits than the user made is stale.
                 if let Some(input) = self.input_mut(*id)
-                    && *count >= input.count
+                    && *count & EDITS >= input.count & EDITS
                 {
+                    input.count = *count;
                     // A new value puts the caret at its end.
                     if input.text != *text {
                         input.selection = None;
@@ -1335,9 +1396,13 @@ impl Screen {
             Command::Focus | Command::FocusInPlace
                 if self.input(id).is_some() && !self.in_disabled_view(id) =>
             {
-                self.focused = Some(id)
+                self.focus_input(id)
             }
-            Command::Blur if id == ROOT || self.focused == Some(id) => self.focused = None,
+            Command::Blur => {
+                for focus in self.focus.values_mut() {
+                    focus.input.take_if(|input| id == ROOT || *input == id);
+                }
+            }
             Command::ScrollTo { x, y, .. } => {
                 let (start, end) = self.scroll_range(id);
                 if let Some(scroll) = self.scroll_mut(id) {
@@ -1370,6 +1435,23 @@ impl Screen {
     /// `text`: each a view in the model, inside the text view (or the span
     /// around it), as a platform finds the one under a finger.
     fn set_spans(&mut self, id: NodeId, text: &nsh_core::AttributedText) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(old_spans) = self.nodes.get(&id).map(|v| v.spans.as_slice()) {
+            for &span in old_spans {
+                if !text.links.iter().any(|l| l.node == span) {
+                    if self.press_nodes.contains(&span) {
+                        self.press_nodes.clear();
+                        self.long_press_node = None;
+                        self.press_lost = true;
+                        self.long_press_lost = false;
+                        self.lost_span = Some(span);
+                    } else if self.long_press_node == Some(span) {
+                        self.long_press_node = None;
+                        self.long_press_lost = true;
+                    }
+                }
+            }
+        }
         self.drop_spans(id);
         let mut links = text.links.clone();
         // Outer spans first, so each finds the one around it made.
@@ -1527,15 +1609,18 @@ impl Screen {
     /// view matches; an error when several do.
     pub fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
         Ok(self
-            .view_style_with_shadows(selector)?
+            .view_style_with_shadows(selector, |_| Ends::new())?
             .map(|(style, _)| style))
     }
 
     /// The same style as [`Screen::view_style`], together with its resolved
     /// shadow layers in paint declaration order. An unshadowed view has an empty slice.
+    /// The values animated values end at win over the style's: `ends` gives
+    /// them for the view and those around it that are bound, if any is.
     pub(crate) fn view_style_with_shadows(
         &self,
         selector: &str,
+        ends: impl FnOnce(&[NodeId]) -> Ends,
     ) -> Result<Option<(ViewStyle, &[nsh_core::BoxShadow])>, String> {
         let parsed = Selector::parse(selector)?;
         let id = match self.resolve(&parsed)[..] {
@@ -1544,21 +1629,41 @@ impl Screen {
             ref all => return Err(format!("`{selector}` matches {} views", all.len())),
         };
         let view = self.nodes.get(&id);
-        let opacity = view.and_then(|v| v.opacity).unwrap_or(1.0);
+        let parent = |id: &NodeId| self.nodes.get(id).and_then(|v| v.parent);
+        let views: Vec<NodeId> = std::iter::successors(Some(id), parent)
+            .filter(|id| self.nodes.get(id).is_some_and(|v| v.bound))
+            .collect();
+        let bound = if views.is_empty() {
+            Ends::new()
+        } else {
+            ends(&views)
+        };
+        let opacity_of = |id: NodeId, v: &View| {
+            let animated = bound.get(&id).and_then(|b| b.opacity);
+            animated.or(v.opacity).unwrap_or(1.0)
+        };
+        let own = bound.get(&id).copied().unwrap_or_default();
+        let opacity = view.map_or(1.0, |v| opacity_of(id, v));
         let mut effective = opacity;
         let mut parent = view.and_then(|v| v.parent);
         while let Some(p) = parent {
             let Some(v) = self.nodes.get(&p) else { break };
-            effective *= v.opacity.unwrap_or(1.0);
+            effective *= opacity_of(p, v);
             parent = v.parent;
         }
         let style = ViewStyle {
-            background_color: view.map(|v| v.background).filter(|c| c & 0xff != 0),
+            background_color: own
+                .background
+                .map(|c| c.0)
+                .or(view.map(|v| v.background))
+                .filter(|c| c & 0xff != 0),
             opacity,
             effective_opacity: effective,
             corner_radii: view.map_or([Points::ZERO; 4], |v| v.corners),
             border_widths: view.map_or([Points::ZERO; 4], |v| v.border_widths),
-            border_colors: view.map_or([0; 4], |v| v.border_colors),
+            border_colors: own
+                .border_color
+                .map_or_else(|| view.map_or([0; 4], |v| v.border_colors), |c| [c.0; 4]),
         };
         let shadows = view
             .and_then(|v| v.effects.as_ref())
@@ -1707,6 +1812,8 @@ impl Screen {
                 pressed: v.accessibility_state.pressed,
                 current: v.accessibility_state.current,
                 busy: v.accessibility_state.busy,
+                required: v.accessibility_state.required,
+                invalid: v.accessibility_state.invalid,
                 value: v.value_text.as_deref().map(str::to_owned),
                 multiline: v.input.as_ref().is_some_and(|i| i.config.multiline),
                 level: v.level,
@@ -1754,13 +1861,45 @@ impl Screen {
             !inside
         });
         self.hovered = hovered;
-        if self.focused.is_some_and(|v| self.within(v, id)) {
-            self.focused = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.pressed.is_empty() {
+                let mut pressed = std::mem::take(&mut self.pressed);
+                pressed.retain(|&v| {
+                    let inside = self.within(v, id);
+                    if inside {
+                        self.clear_state(v, nsh_core::tailwind::state::PRESSED);
+                    }
+                    !inside
+                });
+                self.pressed = pressed;
+            }
+            if self.press_nodes.iter().any(|&v| self.within(v, id)) {
+                if let Some(span) = self
+                    .press_nodes
+                    .iter()
+                    .copied()
+                    .find(|&v| self.nodes.get(&v).is_some_and(|n| n.span.is_some()))
+                {
+                    self.lost_span = Some(span);
+                }
+                self.press_nodes.clear();
+                self.long_press_node = None;
+                self.press_lost = true;
+                self.long_press_lost = false;
+            } else if self.long_press_node.is_some_and(|v| self.within(v, id)) {
+                self.long_press_node = None;
+                self.long_press_lost = true;
+            }
         }
-        if let Some(key) = self.key_focus.filter(|&v| self.within(v, id)) {
-            self.key_focus = None;
-            self.clear_state(key, nsh_core::tailwind::state::FOCUSED);
+        let mut focus = std::mem::take(&mut self.focus);
+        for focus in focus.values_mut() {
+            focus.input.take_if(|v| self.within(*v, id));
+            if let Some(key) = focus.view.take_if(|v| self.within(*v, id)) {
+                self.clear_state(key, nsh_core::tailwind::state::FOCUSED);
+            }
         }
+        self.focus = focus;
         #[cfg(any(test, feature = "js"))]
         if self.children.contains_key(&id) {
             let mut stack = vec![id];
@@ -1896,7 +2035,7 @@ impl Screen {
             );
             let mut content = bounds.origin;
             if let Some(scroll) = &view.scroll {
-                content -= self.content_offset(scroll);
+                content -= Point::new(scroll.x, scroll.y);
             }
             let listed = view.kind.filter(|_| id != ROOT && self.on_screen(own));
             if let Some(kind) = listed {
@@ -2046,7 +2185,7 @@ impl Screen {
             };
             let mut content = frame.origin;
             if let Some(scroll) = &view.scroll {
-                content -= self.content_offset(scroll);
+                content -= Point::new(scroll.x, scroll.y);
                 inner = if scroll.locked {
                     inner.within(bounds)
                 } else if inner.shows(&bounds) {
@@ -2135,9 +2274,14 @@ impl Screen {
         if let Some(horizontal) = horizontal
             && children.len() > 1
         {
+            let from_right = horizontal && self.nodes.get(&id).is_some_and(|v| v.right_to_left);
             let start = |child: &NodeId| {
                 let frame = self.nodes.get(child).map(|v| v.frame).unwrap_or_default();
-                let (main, cross) = if horizontal {
+                let (main, cross) = if from_right {
+                    // The sum is rounded: `nsh_core::scroll::reading_order`.
+                    let right = frame.right().0 + 196_608.0;
+                    (Points(-right), frame.origin.y)
+                } else if horizontal {
                     (frame.origin.x, frame.origin.y)
                 } else {
                     (frame.origin.y, frame.origin.x)
@@ -2399,7 +2543,12 @@ impl Screen {
     /// [`Screen::back_target`] in one window, by its root.
     pub(crate) fn back_target_in(&self, window: NodeId) -> Back {
         let mut attached = self.attached();
-        attached.retain(|id| self.window_of(*id) == window);
+        // Only the stacks and the modals among them decide it: the window
+        // of each of those is looked up, not of every view on screen.
+        attached.retain(|id| {
+            (self.kind(*id) == Some(ViewKind::Stack) || self.modal_order.contains(id))
+                && self.window_of(*id) == window
+        });
         self.back_target_among(&attached)
     }
 
@@ -2614,6 +2763,7 @@ impl Screen {
         self.windows.retain(|(root, _)| *root != id);
         self.hidden_windows.remove(&id);
         self.window_sizes.remove(&id);
+        self.focus.remove(&id);
     }
 
     /// The window the app asked for a back in since the last call.
@@ -4099,13 +4249,7 @@ impl Screen {
             if let Some(scroll) = &p.scroll
                 && let Some(cell) = scroll.sticky.iter().find(|c| c.cell == id)
             {
-                // A sticky cell goes by the offset as its platform counts it,
-                // one pinned to the viewport by what the view shows.
-                let at = if cell.pinned {
-                    self.content_offset(scroll)
-                } else {
-                    Point::new(scroll.x, scroll.y)
-                };
+                let at = Point::new(scroll.x, scroll.y);
                 shift += cell.shift(at, scroll.horizontal, Points::ZERO);
             }
             if p.kind == Some(ViewKind::Modal) {
@@ -4137,7 +4281,7 @@ impl Screen {
             };
             origin += p.frame.origin + self.sticky_shift_of(parent);
             if let Some(scroll) = &p.scroll {
-                origin -= self.content_offset(scroll);
+                origin -= Point::new(scroll.x, scroll.y);
             }
             if p.kind == Some(ViewKind::Modal) {
                 break;
@@ -4184,7 +4328,7 @@ impl Screen {
                 .and_then(|parent| self.nodes.get(&parent))
                 .and_then(|parent| parent.scroll.as_ref())
         {
-            local += self.content_offset(scroll);
+            local += Point::new(scroll.x, scroll.y);
         }
         match Self::transform(view) {
             Some(m) => unproject(&m, local),
@@ -4232,7 +4376,7 @@ impl Screen {
             return Some(at);
         };
         if let Some(scroll) = &outer.scroll {
-            at -= self.content_offset(scroll);
+            at -= Point::new(scroll.x, scroll.y);
         }
         self.point_in_root(parent, at)
     }
@@ -4331,6 +4475,58 @@ impl Screen {
         std::mem::replace(&mut self.hovered, views)
     }
 
+    /// Tracks `views` as pressed by the active headless finger so removing or
+    /// deleting any of them clears `PRESSED` immediately in [`Self::taken_out`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_pressed_views(&mut self, views: Vec<NodeId>) {
+        self.pressed = views;
+    }
+
+    /// Takes the remaining pressed views of the active headless finger.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_pressed_views(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.pressed)
+    }
+
+    /// Tracks the view, target node, and optional separate long-press node
+    /// owning the active headless press.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_press_watch(&mut self, nodes: Vec<NodeId>, long_node: Option<NodeId>) {
+        self.press_nodes = nodes;
+        self.long_press_node = long_node;
+        self.press_lost = false;
+        self.lost_span = None;
+        self.long_press_lost = false;
+    }
+
+    /// Stops watching the active headless press.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn clear_press_watch(&mut self) {
+        self.press_nodes.clear();
+        self.long_press_node = None;
+        self.press_lost = false;
+        self.lost_span = None;
+        self.long_press_lost = false;
+    }
+
+    /// Whether the watched press left the tree since the last check.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_press_lost(&mut self) -> bool {
+        std::mem::replace(&mut self.press_lost, false)
+    }
+
+    /// The removed text span whose press ownership was lost, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_lost_span(&mut self) -> Option<NodeId> {
+        self.lost_span.take()
+    }
+
+    /// Whether a separate long-press-only owner left the tree since the last check.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_long_press_lost(&mut self) -> bool {
+        std::mem::replace(&mut self.long_press_lost, false)
+    }
+
     /// View `id`'s interaction states with `bit` set (or cleared), when it
     /// tracks it and they change. One that ends untracked is cleared without
     /// a word (the core forgot it), or a later report would still name it.
@@ -4417,13 +4613,13 @@ impl Screen {
         }
     }
 
-    /// The views that hear a mouse button released on `id`: it and every
-    /// view around it listening to `onMouseUp`, inside out, as the
-    /// platforms walk them.
-    pub(crate) fn mouse_up_targets(&self, mut id: NodeId) -> Vec<NodeId> {
+    /// The views that hear a mouse button pressed or released on `id`: it
+    /// and every view around it listening to `kind` (`onMouseDown`,
+    /// `onMouseUp`), inside out, as the platforms walk them.
+    pub(crate) fn mouse_button_targets(&self, mut id: NodeId, kind: EventKind) -> Vec<NodeId> {
         let mut targets = Vec::new();
         while let Some(view) = self.nodes.get(&id) {
-            if view.events.contains(EventKind::MouseUp) {
+            if view.events.contains(kind) {
                 targets.push(id);
             }
             let Some(parent) = view.parent else {
@@ -4464,9 +4660,13 @@ impl Screen {
         let nearest = |kinds: &[EventKind]| {
             self.up_to(id, |v| kinds.iter().any(|&kind| v.events.contains(kind)))
         };
-        nearest(&[EventKind::MouseUp, EventKind::AuxClick])
-            .or_else(|| nearest(&[EventKind::Press]))
-            .unwrap_or(id)
+        nearest(&[
+            EventKind::MouseDown,
+            EventKind::MouseUp,
+            EventKind::AuxClick,
+        ])
+        .or_else(|| nearest(&[EventKind::Press]))
+        .unwrap_or(id)
     }
 
     /// The app's keyboard shortcuts (`nsh/keymap`).
@@ -4672,23 +4872,60 @@ impl Screen {
         self.nodes.get_mut(&id)?.input.as_mut()
     }
 
-    /// The input that has the focus.
+    /// The input that has the focus in the window the keys go to.
     pub(crate) fn focused(&self) -> Option<NodeId> {
-        self.focused
+        self.focus_in(self.key_window()).input
     }
 
-    pub(crate) fn set_focused(&mut self, id: Option<NodeId>) {
-        self.focused = id;
-    }
-
-    /// The view (not an input) with the keyboard focus, while it is
-    /// mounted: a pressable or a `focusable` view Tab moved it to.
+    /// The view (not an input) with the keyboard focus in the window the
+    /// keys go to, while it is mounted: a pressable or a `focusable` view
+    /// Tab moved it to.
     pub(crate) fn key_focus(&self) -> Option<NodeId> {
-        self.key_focus.filter(|id| self.nodes.contains_key(id))
+        self.focus_in(self.key_window()).view
     }
 
-    pub(crate) fn set_key_focus(&mut self, id: Option<NodeId>) {
-        self.key_focus = id;
+    /// The root of the window the keys go to.
+    pub(crate) fn key_window(&self) -> NodeId {
+        self.key_window.unwrap_or(ROOT)
+    }
+
+    /// The keys go to the window `root` from now on. Each window keeps its
+    /// own focus, as the desktops' do: no view hears of the change.
+    pub(crate) fn set_key_window(&mut self, root: NodeId) {
+        self.key_window = Some(root);
+    }
+
+    /// The root of the window whose focus view `id` takes.
+    pub(crate) fn focus_window(&self, id: NodeId) -> NodeId {
+        match self.key_window {
+            Some(_) => self.window_of(id),
+            None => ROOT,
+        }
+    }
+
+    /// What has the keyboard focus in each window, by the window's root.
+    pub(crate) fn focuses(&self) -> Vec<(NodeId, WindowFocus)> {
+        let own = self.key_window.iter().flat_map(|_| &self.windows);
+        std::iter::once(ROOT)
+            .chain(own.map(|(root, _)| *root))
+            .map(|root| (root, self.focus_in(root)))
+            .collect()
+    }
+
+    /// What has the keyboard focus in the window `root`.
+    pub(crate) fn focus_in(&self, root: NodeId) -> WindowFocus {
+        let mut focus = self.focus.get(&root).copied().unwrap_or_default();
+        focus.view.take_if(|id| !self.nodes.contains_key(id));
+        focus
+    }
+
+    pub(crate) fn set_focus_in(&mut self, root: NodeId, focus: WindowFocus) {
+        self.focus.insert(root, focus);
+    }
+
+    fn focus_input(&mut self, id: NodeId) {
+        let window = self.focus_window(id);
+        self.focus.entry(window).or_default().input = Some(id);
     }
 
     /// Tab's stops, in tree order (a scroll view's content in screen
@@ -4807,9 +5044,19 @@ impl Screen {
         })
     }
 
-    /// On Windows the stop under the pointer takes the focus before
-    /// PressDown. It may be inside the view that hears the press.
-    pub(crate) fn windows_press_focus(&self, view: NodeId, at: Point<Points>) -> Option<NodeId> {
+    /// What has the focus after a press at `at` on a desktop, before
+    /// PressDown. On Windows and Linux the stop under the pointer takes it,
+    /// which may be inside the view that hears the press; on macOS only a
+    /// `focusable` view not around a control. A press on anything else
+    /// leaves it where it is, in a field too, unless the field is in a
+    /// popup (an anchored overlay) and the press beside it. A text to select takes it from a
+    /// view, and leaves a field editing.
+    pub(crate) fn desktop_press_focus(
+        &self,
+        view: NodeId,
+        at: Point<Points>,
+        controls: bool,
+    ) -> Option<NodeId> {
         let hit = self.hit_pointer_for(view, at);
         // A press can still reach a scrolled-out target. Never focus an
         // unrelated view at its laid-out center.
@@ -4817,18 +5064,49 @@ impl Screen {
         if self.native_host(hit).is_some() {
             return None;
         }
+        let focus = self.focus_in(self.focus_window(view));
         if self.input(hit).is_some() || self.keeps_focus(hit) {
-            return self.focused().or(self.key_focus());
+            return focus.current();
         }
         self.window_chain(hit)
             .into_iter()
+            .take_while(|&id| controls || !self.hears(id, EventKind::Press))
             .find(|&id| {
                 self.span(id).is_none()
                     && self.is_tab_stop(id)
                     && !self.in_hidden_view(id)
                     && self.receives_pointer(id)
             })
-            .or_else(|| self.key_focus())
+            .or_else(|| {
+                let field = focus.input;
+                if self.selects_text(hit) {
+                    return field;
+                }
+                let popup = field.and_then(|field| {
+                    self.window_chain(field)
+                        .into_iter()
+                        .find(|id| self.nodes.get(id).is_some_and(|v| v.anchored))
+                });
+                field
+                    .filter(|_| popup.is_none_or(|popup| self.within(hit, popup)))
+                    .or(focus.view)
+            })
+    }
+
+    /// Whether a mouse press on `id` starts a text selection: it is on a text
+    /// to select, and on no control or link in it.
+    fn selects_text(&self, id: NodeId) -> bool {
+        let own = self
+            .nodes
+            .get(&id)
+            .and_then(|v| v.attributed.as_ref())
+            .is_some_and(|t| t.selectable == Some(true));
+        (own || self.selection_area(id).is_some())
+            && !self.disabled_from(id, None)
+            && !self
+                .window_chain(id)
+                .into_iter()
+                .any(|id| self.hears(id, EventKind::Press))
     }
 
     /// Whether `id` or a view it is in is `focusable={false}`: a press
@@ -4998,10 +5276,19 @@ impl Screen {
         out
     }
 
-    /// The first and last offsets scroll view `id` rests at along its axis,
-    /// as its platform counts them: from the room `contentInset` keeps before
-    /// its content to where the content's end and the room after it are in
-    /// the frame (unbounded while the content's size is not known).
+    /// The room scroll view `id` keeps around its content: its
+    /// `contentInset`, none in the browser host.
+    pub(crate) fn scroll_room(&self, id: NodeId) -> EdgeInsets {
+        match self.nodes.get(&id).and_then(|view| view.scroll.as_ref()) {
+            Some(scroll) if self.os != Some(Os::Web) => scroll.behavior.content_inset,
+            _ => EdgeInsets::default(),
+        }
+    }
+
+    /// The first and last offsets scroll view `id` rests at along its axis:
+    /// from the room `contentInset` keeps before its content to where the
+    /// content's end and the room after it are in the frame (unbounded while
+    /// the content's size is not known).
     pub(crate) fn scroll_range(&self, id: NodeId) -> (Points, Points) {
         let Some(view) = self.nodes.get(&id) else {
             return Default::default();
@@ -5009,58 +5296,46 @@ impl Screen {
         let Some(scroll) = &view.scroll else {
             return Default::default();
         };
-        let (inset, frame) = (scroll.behavior.content_inset, view.frame.size);
+        let (room, frame) = (self.scroll_room(id), view.frame.size);
         let (before, after, viewport, content) = if scroll.horizontal {
             let content = scroll.content.map(|c| c.width);
-            (inset.left, inset.right, frame.width, content)
+            (room.left, room.right, frame.width, content)
         } else {
             let content = scroll.content.map(|c| c.height);
-            (inset.top, inset.bottom, frame.height, content)
+            (room.top, room.bottom, frame.height, content)
         };
-        let (start, room) = match self.os {
-            // The room is padding in its scroll views, which count from there.
-            Some(Os::Android) => (Points::ZERO, before + after),
-            // The browser host keeps none.
-            Some(Os::Web) => (Points::ZERO, Points::ZERO),
-            // Not `-before`: that is `-0` without a `contentInset`.
-            _ => (Points::ZERO - before, after),
-        };
-        let end = content.map_or(Points(f32::INFINITY), |c| c + room - viewport);
+        // Not `-before`: that is `-0` without a `contentInset`.
+        let start = Points::ZERO - before;
+        let end = content.map_or(Points(f32::INFINITY), |c| c + after - viewport);
         (start, end.max(start))
     }
 
-    /// The point of its content that `scroll` shows at its top left corner:
-    /// its offset, less the room Android counts in that.
-    fn content_offset(&self, scroll: &Scroll) -> Point<Points> {
-        let offset = Point::new(scroll.x, scroll.y);
-        if self.os != Some(Os::Android) {
-            return offset;
-        }
-        let room = scroll.behavior.content_inset;
-        offset - Point::new(room.left, room.top)
-    }
-
-    /// Scroll view `id`'s `contentInset` changed, its first offset having
-    /// been `was`. One at its start stays there; any other, a pulled one
-    /// included, stays as far from it as it was, its content moving with the
-    /// room before it, or keeps its offset, as UIKit's do. UIKit reports an
-    /// offset it moves; the others tell the new one with the next scroll.
-    fn start_moved(&mut self, id: NodeId, was: Points) {
-        let (start, _) = self.scroll_range(id);
-        let ios = self.os == Some(Os::Ios);
-        let Some(scroll) = self.scroll_mut(id).filter(|_| start != was) else {
+    /// The room around scroll view `id`'s content changed, having been
+    /// `was`. A view at its start stays there, as every view is across its
+    /// axis; any other, a pulled one included, stays as far from it as it
+    /// was, its content moving with the room before it, or keeps its offset,
+    /// as UIKit's do. The phones report the new offset, Android that the view
+    /// rests there; the others tell it with the next scroll.
+    fn room_changed(&mut self, id: NodeId, was: EdgeInsets) {
+        let room = self.scroll_room(id);
+        let os = self.os;
+        let Some(scroll) = self.scroll_mut(id) else {
             return;
         };
-        let at = if scroll.horizontal {
-            &mut scroll.x
-        } else {
-            &mut scroll.y
-        };
-        if !ios {
-            *at += start - was;
-        } else if *at == was {
-            *at = start;
+        let before = (scroll.x, scroll.y);
+        for (at, was, room) in [
+            (&mut scroll.x, was.left, room.left),
+            (&mut scroll.y, was.top, room.top),
+        ] {
+            if os != Some(Os::Ios) || *at == -was {
+                *at += was - room;
+            }
+        }
+        if (scroll.x, scroll.y) != before && matches!(os, Some(Os::Ios | Os::Android)) {
             self.moved(id);
+            if os == Some(Os::Android) {
+                self.rested.push(id);
+            }
         }
     }
 
@@ -5099,6 +5374,12 @@ impl Screen {
     /// The scroll views the core's items moved since the last call.
     pub(crate) fn take_scrolled(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.scrolled)
+    }
+
+    /// The scroll views that came to rest where a `contentInset` put them
+    /// since the last call.
+    pub(crate) fn take_rested(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.rested)
     }
 }
 
@@ -5299,6 +5580,8 @@ pub(crate) fn protocol_accessibility(n: AccessibilityNode) -> nsh_dev::protocol:
         .to_owned()
     });
     out.busy = n.busy;
+    out.required = n.required;
+    out.invalid = n.invalid;
     out.value = n.value;
     out.level = n.level;
     out.description = n.description;
@@ -5826,81 +6109,75 @@ mod tests {
 
     #[test]
     fn pinned_sticky_cells_stay_visible_over_a_scrolled_inset_viewport() {
-        // Where the sticky cell shows: Android's scroll views count the room
-        // before the content, so it sticks below that there.
-        for (os, sticks) in [(Os::MacOs, (-100.0, 0.0)), (Os::Android, (-90.0, 20.0))] {
-            let mut screen = Screen::default();
-            screen.set_os(os);
-            let behavior = nsh_core::ScrollBehavior {
-                content_inset: nsh_core::EdgeInsets {
-                    left: Points(10.0),
-                    top: Points(20.0),
-                    ..Default::default()
-                },
+        let mut screen = Screen::default();
+        let behavior = nsh_core::ScrollBehavior {
+            content_inset: nsh_core::EdgeInsets {
+                left: Points(10.0),
+                top: Points(20.0),
                 ..Default::default()
-            };
-            let mut pinned = StickyCell::default();
-            pinned.cell = 4;
-            pinned.pinned = true;
-            let mut sticky = StickyCell::default();
-            sticky.cell = 6;
-            sticky.start = Points(100.0);
-            sticky.end = Points(300.0);
-            let cells = vec![pinned, sticky];
-            screen.apply(&batch(vec![
-                create(2, ViewKind::Scroll),
-                create(4, ViewKind::View),
-                create(5, ViewKind::View),
-                create(6, ViewKind::View),
-                frame(2, 0.0, 0.0, 200.0, 200.0),
-                frame(4, 0.0, 0.0, 10.0, 200.0),
-                frame(5, 2.0, 4.0, 6.0, 40.0),
-                frame(6, 0.0, 100.0, 200.0, 40.0),
-                insert(1, 2),
-                insert(2, 4),
-                insert(4, 5),
-                insert(2, 6),
-                MountItem::ScrollConfig {
-                    id: 2,
-                    horizontal: false,
-                    scrollbar_visible: false,
-                    replaced: true,
-                    scroll_value: None,
-                    pull_value: None,
-                    keyboard_dismiss: Default::default(),
-                    mirrored: false,
-                },
-                MountItem::ScrollBehavior {
-                    id: 2,
-                    behavior: Box::new(behavior),
-                },
-                MountItem::StickyCells { id: 2, cells },
-            ]));
-            let scroll = screen.scroll_mut(2).unwrap();
-            scroll.x = Points(100.0);
-            scroll.y = Points(300.0);
-            // The bar stays over the viewport; an ordinary sticky cell still
-            // lives in the content's leading inset across the scroll axis.
-            assert_eq!(
-                screen.bounds_in_root(4),
-                Some(Bounds::new(
-                    nsh_core::geometry::point(Points::ZERO, Points::ZERO),
-                    nsh_core::geometry::size(Points(10.0), Points(200.0)),
-                ))
-            );
-            assert_eq!(
-                screen.visible_bounds_in_root(5),
-                Some(Bounds::new(
-                    nsh_core::geometry::point(Points(2.0), Points(4.0)),
-                    nsh_core::geometry::size(Points(6.0), Points(40.0)),
-                ))
-            );
-            assert_eq!(
-                screen.bounds_in_root(6).unwrap().origin,
-                nsh_core::geometry::point(Points(sticks.0), Points(sticks.1)),
-                "{os:?}"
-            );
-        }
+            },
+            ..Default::default()
+        };
+        let mut pinned = StickyCell::default();
+        pinned.cell = 4;
+        pinned.pinned = true;
+        let mut sticky = StickyCell::default();
+        sticky.cell = 6;
+        sticky.start = Points(100.0);
+        sticky.end = Points(300.0);
+        let cells = vec![pinned, sticky];
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Scroll),
+            create(4, ViewKind::View),
+            create(5, ViewKind::View),
+            create(6, ViewKind::View),
+            frame(2, 0.0, 0.0, 200.0, 200.0),
+            frame(4, 0.0, 0.0, 10.0, 200.0),
+            frame(5, 2.0, 4.0, 6.0, 40.0),
+            frame(6, 0.0, 100.0, 200.0, 40.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(4, 5),
+            insert(2, 6),
+            MountItem::ScrollConfig {
+                id: 2,
+                horizontal: false,
+                scrollbar_visible: false,
+                replaced: true,
+                scroll_value: None,
+                pull_value: None,
+                keyboard_dismiss: Default::default(),
+                mirrored: false,
+            },
+            MountItem::ScrollBehavior {
+                id: 2,
+                behavior: Box::new(behavior),
+            },
+            MountItem::StickyCells { id: 2, cells },
+        ]));
+        let scroll = screen.scroll_mut(2).unwrap();
+        scroll.x = Points(100.0);
+        scroll.y = Points(300.0);
+        // The bar stays over the viewport; an ordinary sticky cell still
+        // lives in the content's leading inset across the scroll axis.
+        assert_eq!(
+            screen.bounds_in_root(4),
+            Some(Bounds::new(
+                nsh_core::geometry::point(Points::ZERO, Points::ZERO),
+                nsh_core::geometry::size(Points(10.0), Points(200.0)),
+            ))
+        );
+        assert_eq!(
+            screen.visible_bounds_in_root(5),
+            Some(Bounds::new(
+                nsh_core::geometry::point(Points(2.0), Points(4.0)),
+                nsh_core::geometry::size(Points(6.0), Points(40.0)),
+            ))
+        );
+        assert_eq!(
+            screen.bounds_in_root(6).unwrap().origin,
+            nsh_core::geometry::point(Points(-100.0), Points::ZERO)
+        );
     }
 
     fn batch(items: Vec<MountItem>) -> MountBatch {
@@ -6530,8 +6807,13 @@ mod tests {
         ]));
         screen.set_hovered(vec![4, 2]);
         screen.set_state(4, HOVERED, true);
-        screen.set_focused(Some(6));
-        screen.set_key_focus(Some(8));
+        screen.set_focus_in(
+            ROOT,
+            WindowFocus {
+                input: Some(6),
+                view: Some(8),
+            },
+        );
         screen.set_state(8, FOCUSED, true);
         // Removed, kept alive (a JS cycle holds it): it and what it holds
         // leave the hover and the focus, their states cleared.
@@ -6546,6 +6828,100 @@ mod tests {
         screen.apply(&batch(vec![MountItem::Delete { id: 2 }]));
         assert_eq!(screen.set_hovered(Vec::new()), Vec::<NodeId>::new());
         assert_eq!(screen.take_restated(), []);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_removed_and_reinserted_view_loses_pressed_and_press_ownership() {
+        use nsh_core::tailwind::state::PRESSED;
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::View),
+            create(6, ViewKind::View),
+            MountItem::TrackStates {
+                id: 4,
+                states: PRESSED,
+            },
+            insert(1, 2),
+            insert(2, 4),
+            insert(4, 6),
+        ]));
+        screen.set_pressed_views(vec![4]);
+        screen.set_press_watch(vec![4], Some(6));
+        assert_eq!(screen.set_state(4, PRESSED, true), Some(PRESSED));
+
+        // Removing only the inner long-press-only child marks long_press_lost
+        // without discarding the outer tap owner.
+        screen.apply(&batch(vec![MountItem::Remove { id: 6 }, insert(4, 6)]));
+        assert!(screen.take_long_press_lost());
+        assert!(!screen.take_press_lost());
+        assert_eq!(screen.take_restated(), []);
+
+        // Same-batch Remove -> Insert must still clear PRESSED and mark the press lost.
+        screen.apply(&batch(vec![MountItem::Remove { id: 4 }, insert(2, 4)]));
+        assert!(screen.in_tree(4));
+        assert!(screen.take_press_lost());
+        assert_eq!(screen.take_restated(), [(4, 0)]);
+        assert_eq!(screen.take_pressed_views(), Vec::<NodeId>::new());
+
+        // Cross-batch ancestor removal clears PRESSED and marks press lost before re-insert.
+        screen.set_pressed_views(vec![4]);
+        screen.set_press_watch(vec![4], None);
+        assert_eq!(screen.set_state(4, PRESSED, true), Some(PRESSED));
+        screen.apply(&batch(vec![MountItem::Remove { id: 2 }]));
+        assert!(screen.take_press_lost());
+        assert_eq!(screen.take_restated(), [(4, 0)]);
+        screen.apply(&batch(vec![insert(1, 2)]));
+        assert_eq!(screen.take_pressed_views(), Vec::<NodeId>::new());
+
+        // Removing an inline text span via MountItem::Text marks press_lost
+        // and records the span id for core state cleanup, whereas rebuilding
+        // the same span link (e.g. an activeStyle update) preserves it.
+        let with_span = nsh_core::AttributedText {
+            text: "Tap".into(),
+            links: vec![nsh_core::TextLink {
+                node: 10,
+                start: 0,
+                end: 3,
+                events: EventMask::default(),
+                focus_stop: true,
+            }],
+            ..Default::default()
+        };
+        let without_span = nsh_core::AttributedText {
+            text: "Tap".into(),
+            ..Default::default()
+        };
+        screen.apply(&batch(vec![
+            create(8, ViewKind::Text),
+            insert(1, 8),
+            MountItem::Text {
+                id: 8,
+                text: Arc::new(with_span.clone()),
+                content: Bounds::default(),
+                layout: nsh_core::TextLayout(Arc::new(())),
+            },
+        ]));
+        screen.set_press_watch(vec![8, 10], None);
+        // Same link rebuilt -> press stays intact.
+        screen.apply(&batch(vec![MountItem::Text {
+            id: 8,
+            text: Arc::new(with_span),
+            content: Bounds::default(),
+            layout: nsh_core::TextLayout(Arc::new(())),
+        }]));
+        assert!(!screen.take_press_lost());
+        assert_eq!(screen.take_lost_span(), None);
+        // Link removed -> press lost and span id returned.
+        screen.apply(&batch(vec![MountItem::Text {
+            id: 8,
+            text: Arc::new(without_span),
+            content: Bounds::default(),
+            layout: nsh_core::TextLayout(Arc::new(())),
+        }]));
+        assert!(screen.take_press_lost());
+        assert_eq!(screen.take_lost_span(), Some(10));
     }
 
     #[test]

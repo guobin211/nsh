@@ -28,7 +28,7 @@ use std::{
 };
 
 use nsh_core::{
-    TouchEvent, TouchPhase,
+    AccessibilityValue, TouchEvent, TouchPhase,
     element::{EventKind, EventPayload, Style, os},
     platform::Os,
     prelude::*,
@@ -39,7 +39,8 @@ use super::{
     DataTablePart, DataTableProps, DataTableSortDirection,
     columns::Columns,
     controller::{
-        CustomCell, Dt, Geo, MOVE_SLOP, MoveDrag, PressRegion, SORT_WIDTH, secondary_modifier,
+        CustomCell, Dt, Geo, MOVE_SLOP, MoveDrag, PressRegion, SORT_WIDTH, ShownSort,
+        secondary_modifier,
     },
     selection::Selection,
 };
@@ -143,7 +144,12 @@ fn parts_with<E: Element>(
 /// [`parts`] of one part, which an element keeps all its life: its typed
 /// styles, there as it is made, are followed as they are.
 fn part<E: Element>(el: E, props: DataTableProps, which: DataTablePart) -> E {
-    parts(el, props, &[], move || vec![which])
+    let el = el.app_class(move || props.classes.with(|c| c.get(which).cloned()));
+    state_part_style(el, false, move || {
+        props
+            .styles
+            .with(|s| s.get(which).cloned().unwrap_or_default())
+    })
 }
 
 /// `parts` with the column's own classes after the parts', which are the
@@ -320,16 +326,23 @@ struct DragStroke {
 fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
     let stroke = Rc::new(Cell::new(None::<DragStroke>));
     let auto_scroll = Rc::new(RefCell::new(None::<Spawned<()>>));
-    {
+    let stop_scroll = {
         let auto_scroll = auto_scroll.clone();
-        cleanup(move || {
-            auto_scroll.borrow_mut().take();
-        });
+        move || {
+            if let Some(task) = auto_scroll.borrow_mut().take() {
+                task.cancel();
+            }
+        }
+    };
+    {
+        let stop_scroll = stop_scroll.clone();
+        cleanup(stop_scroll);
     }
     let apply = {
         let dt = dt.clone();
         move |range| {
             hit_view.cancel_press();
+            dt.release_cell();
             dt.take_focus();
             dt.select_drag_range(range);
         }
@@ -350,7 +363,7 @@ fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
         if !dt.props.cell_range_selectable.get_untracked()
             || !dt.props.cell_selectable.get_untracked()
         {
-            auto_scroll.borrow_mut().take();
+            stop_scroll();
             stroke.set(None);
             return;
         }
@@ -364,7 +377,7 @@ fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
         let viewport = dt.drag_viewport_point(point.location);
         match event.phase {
             TouchPhase::Start => {
-                auto_scroll.borrow_mut().take();
+                stop_scroll();
                 stroke.set(None);
                 let shift = event.modifiers.shift;
                 if secondary_modifier(event.modifiers)
@@ -395,12 +408,12 @@ fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
                                 }));
                         }
                     } else {
-                        auto_scroll.borrow_mut().take();
+                        stop_scroll();
                     }
                 }
             }
             TouchPhase::End | TouchPhase::Cancel => {
-                auto_scroll.borrow_mut().take();
+                stop_scroll();
                 if event.phase == TouchPhase::End
                     && let Some(drag) = stroke.get()
                 {
@@ -419,6 +432,7 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
     let (scroll_dt, hscroll_dt, strip_dt) = (dt.clone(), dt.clone(), dt.clone());
     let (top_dt, height_dt, width_dt) = (dt.clone(), dt.clone(), dt.clone());
     let (press, hover, menu) = (dt.clone(), dt.clone(), dt.clone());
+    let touch = dt.clone();
     let indicator_dt = dt.clone();
     let wheel = dt.clone();
     let scaled = {
@@ -444,6 +458,7 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
         })
         .bounces(move || props.bounces.get())
         .on_scroll(move |e: &ScrollEvent| {
+            scroll_dt.release_cell();
             if scroll_dt
                 .wheel_y
                 .get_untracked()
@@ -503,6 +518,7 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                             move |_: &Point<Points>| dt.rest()
                         })
                         .on_scroll(move |e: &ScrollEvent| {
+                            hscroll_dt.release_cell();
                             if hscroll_dt
                                 .wheel_x
                                 .get_untracked()
@@ -530,15 +546,24 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                 .min_h(relative(1.0))
                                 .h(move || Length::from(px(strip_dt.geo().y.extent() as f32)))
                                 .element_ref(&hit_view)
-                                .when(rows_read_in_scroll() || voice_over(), |v| {
-                                    v.accessible(false)
+                                // The stop of Tab says the table's name; as a
+                                // group of its rows, which a grid may hold, it
+                                // is no second table inside it.
+                                .map(|v| match rows_read_in_scroll() || voice_over() {
+                                    true => v.accessible(false),
+                                    false => v
+                                        .role(AccessibilityRole::RowGroup)
+                                        .optional_label(dt.props.accessibility_label),
                                 })
                                 // A custom cell's own cursor (#4971).
                                 .cursor({
                                     let cursor = dt.cell_cursor;
                                     move || cursor.get()
                                 })
-                                .on_touch(drag)
+                                .on_touch(move |e: &TouchEvent| {
+                                    touch.press_state(e);
+                                    drag(e);
+                                })
                                 .on(EventKind::Press, move |p: &EventPayload| {
                                     if let EventPayload::Press(e) = p {
                                         press.press_with(e);
@@ -1755,7 +1780,10 @@ fn cell_content(
                 text: render_dt.cell_text(row, def),
                 ..value
             };
-            Some((render, key.clone(), value, row_hash.get()))
+            // Which cell it is: what a view of one holds never goes to
+            // another's.
+            let cell = u64::from(value.row) << 32 | u64::from(value.column);
+            Some((render, key.clone(), cell, value, row_hash.get()))
         })
         .into_element()
     } else {
@@ -2121,7 +2149,6 @@ fn group_cell(dt: Dt, group: GroupCell, which: Region, w: Windows) -> impl IntoE
 
 /// The title of a column.
 fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl IntoElement {
-    let props = dt.props;
     let st_dt = dt.clone();
     let (align, sortable) = {
         let st = dt.st.borrow();
@@ -2131,17 +2158,7 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
             column.is_some_and(|c| c.sortable),
         )
     };
-    let sorted = {
-        let dt = dt.clone();
-        computed(move || {
-            let key = dt.st.borrow().defs.get(def).map(|c| c.key.clone())?;
-            props
-                .sort
-                .get()
-                .filter(|s| s.key == key)
-                .map(|s| s.direction)
-        })
-    };
+    let sorted = dt.sorted(def);
     let range_selected = {
         let dt = dt.clone();
         computed(move || {
@@ -2194,11 +2211,13 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
     );
     let (drag_dt, header_menu_dt) = (dt.clone(), dt.clone());
     let moved = Rc::new(Cell::new(false));
-    let (down_moved, up_moved) = (moved.clone(), moved.clone());
+    let (press_moved, down_moved, up_moved) = (moved.clone(), moved.clone(), moved.clone());
     let col_dt = dt.clone();
     let el = column_parts(
         view()
             .role(AccessibilityRole::ColumnHeader)
+            // Named by its content, it would say the sort button's name too.
+            .when(sortable && !custom, |v| v.label(dt.title(def)))
             .accessibility_state(move || AccessibilityState {
                 selected: selected.get(),
                 ..AccessibilityState::default()
@@ -2232,6 +2251,11 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
                 DataTableAlign::End => v.justify_end(),
             })
             .focusable(false)
+            // A drag that moved the column mostly ends its press: the flag
+            // it set is not the next one's.
+            .on(EventKind::PressDown, move |_: &EventPayload| {
+                press_moved.set(false)
+            })
             .on(EventKind::Press, move |p: &EventPayload| {
                 // A drag that moved the column is not a press.
                 if up_moved.replace(false) {
@@ -2296,7 +2320,7 @@ fn title_content(
     dt: Dt,
     def: usize,
     align: DataTableAlign,
-    sorted: Memo<Option<DataTableSortDirection>>,
+    sorted: ShownSort,
     sortable: bool,
     custom: bool,
     selected: Memo<bool>,
@@ -2377,11 +2401,9 @@ fn title_content(
 
 /// The sort button at the end of a sortable title: its hit area and
 /// direction, pressing which asks for the next sort. The app styles it.
-fn sort_button(
-    dt: Dt,
-    def: usize,
-    sorted: Memo<Option<DataTableSortDirection>>,
-) -> impl IntoElement {
+/// Screen readers hear `Sort by` and the title, and the direction as its
+/// value.
+fn sort_button(dt: Dt, def: usize, sorted: ShownSort) -> impl IntoElement {
     let props = dt.props;
     let id = format!("sort:{}", dt.st.borrow().defs[def].key);
     part(
@@ -2393,6 +2415,19 @@ fn sort_button(
             .items_center()
             .justify_center()
             .role(AccessibilityRole::Button)
+            .label(format!("Sort by {}", dt.title(def)))
+            .accessibility_value(move || {
+                sorted.get().map(|direction| AccessibilityValue {
+                    text: Some(
+                        match direction {
+                            DataTableSortDirection::Ascending => "ascending",
+                            DataTableSortDirection::Descending => "descending",
+                        }
+                        .into(),
+                    ),
+                    ..AccessibilityValue::default()
+                })
+            })
             .test_id(&id)
             .focusable(false)
             .on_press(move || dt.sort_next(def))
@@ -2407,10 +2442,7 @@ fn sort_button(
 /// In a terminal, one glyph: `▲` ascending, `▼` descending, `↕` unsorted,
 /// each the part of its direction (an unsorted column's `↕` the ascending
 /// part's, not selected: as faint as an unsorted chevron).
-fn sort_icons(
-    props: DataTableProps,
-    sorted: Memo<Option<DataTableSortDirection>>,
-) -> Vec<AnyElement> {
+fn sort_icons(props: DataTableProps, sorted: ShownSort) -> Vec<AnyElement> {
     // A terminal draws no chevrons: the direction is one Cell's glyph.
     if crate::terminal::is_terminal() {
         return vec![
